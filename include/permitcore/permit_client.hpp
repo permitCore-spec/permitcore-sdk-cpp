@@ -24,6 +24,7 @@ struct ValidateResult {
     int         offline_grace_days   = 0;
     std::string min_version;
     std::string max_version;
+    bool        is_offline           = false; // true when served from local cache (server unreachable)
 };
 
 struct MeterResult {
@@ -57,14 +58,20 @@ public:
  *   permitcore::PermitClient client("https://api.yourapp.com");
  *   auto result = client.validate("PERMIT-XXXX-XXXX-XXXX-XXXX");
  *   if (result.is_valid) { ... }
+ *
+ * Offline grace period: when a license's offline_grace_days is set, successful
+ * validate/activate results are cached to a local temp file. If a later call
+ * cannot reach the server, the cached result is returned instead (is_offline
+ * is true) until the grace period expires. Disable via enable_offline_cache.
  */
 class PermitClient {
 public:
     /**
      * @param base_url  API base URL, e.g. "https://api.yourapp.com"
      * @param timeout_s HTTP timeout in seconds (default: 10)
+     * @param enable_offline_cache Cache successful results for the offline grace period (default: true)
      */
-    explicit PermitClient(std::string base_url, long timeout_s = 10);
+    explicit PermitClient(std::string base_url, long timeout_s = 10, bool enable_offline_cache = true);
     ~PermitClient();
 
     // Non-copyable, moveable
@@ -97,6 +104,7 @@ public:
 private:
     std::string base_url_;
     long        timeout_s_;
+    bool        enable_offline_cache_;
 
     std::string http_get(const std::string& url);
     std::string http_post(const std::string& url, const std::string& body);
@@ -107,6 +115,12 @@ private:
     static std::string    get_json_string(const std::string& json, const std::string& key);
     static bool           get_json_bool(const std::string& json, const std::string& key);
     static int            get_json_int(const std::string& json, const std::string& key);
+
+    // Offline grace-period cache
+    void        save_to_cache(const std::string& license_key, const ValidateResult& result);
+    std::optional<ValidateResult> load_from_cache(const std::string& license_key);
+    static std::string cache_path(const std::string& license_key);
+    static std::string serialize_validate(const ValidateResult& r);
 };
 
 } // namespace permitcore
