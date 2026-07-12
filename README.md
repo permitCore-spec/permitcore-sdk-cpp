@@ -1,6 +1,6 @@
 # PermitCore C++ SDK
 
-Official C++ client for [PermitCore](https://permitcore.dev) license management.
+Official C++ client for [PermitCore](https://permitcore.net) license management.
 
 **Requirements:** C++17, libcurl (link-time dependency)
 
