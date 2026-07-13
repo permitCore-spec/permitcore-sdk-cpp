@@ -1,14 +1,38 @@
 #include "permitcore/permit_client.hpp"
 
 #include <curl/curl.h>
+#include <openssl/evp.h>
+#include <openssl/ec.h>
+#include <openssl/ecdsa.h>
+#include <openssl/bn.h>
+#include <openssl/x509.h>
+#include <openssl/sha.h>
 #include <sstream>
 #include <fstream>
 #include <stdexcept>
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <functional>
+#include <memory>
+
+// EVP_PKEY_get1_EC_KEY / ECDSA_do_verify / EC_KEY_free are deprecated (but still
+// functional) in OpenSSL 3.x in favour of the EVP_PKEY-level verify API. We keep the
+// EC_KEY-based low-level API deliberately — it takes a raw (r, s) signature directly
+// with no DER encode/decode step, and it compiles cleanly against both OpenSSL 1.1 and
+// 3.x — and just suppress the deprecation warning locally around the calls that use it.
+#if defined(__GNUC__) || defined(__clang__)
+    #define PC_BEGIN_SUPPRESS_DEPRECATED _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated-declarations\"")
+    #define PC_END_SUPPRESS_DEPRECATED   _Pragma("GCC diagnostic pop")
+#elif defined(_MSC_VER)
+    #define PC_BEGIN_SUPPRESS_DEPRECATED __pragma(warning(push)) __pragma(warning(disable: 4996))
+    #define PC_END_SUPPRESS_DEPRECATED   __pragma(warning(pop))
+#else
+    #define PC_BEGIN_SUPPRESS_DEPRECATED
+    #define PC_END_SUPPRESS_DEPRECATED
+#endif
 
 namespace permitcore {
 
@@ -312,6 +336,344 @@ std::optional<ValidateResult> PermitClient::load_from_cache(const std::string& l
         return r;
     } catch (...) {
         return std::nullopt;
+    }
+}
+
+// ── Offline activation tokens ──────────────────────────────────────────────────
+//
+// Token format: pc_offline_v1.<base64url(payload_json)>.<base64url(signature)>
+// The signed bytes are the UTF-8 bytes of the base64url PAYLOAD STRING (parts[1] as
+// ASCII text) — not the decoded JSON. Signature is ECDSA P-256/SHA-256 in raw IEEE
+// P1363 format (64 bytes: r[32] || s[32]), not ASN.1 DER — matching .NET's
+// ECDsa.SignData/VerifyData on the server (OfflineActivationService).
+
+namespace {
+
+const char* kOfflineTokenPrefix = "pc_offline_v1";
+
+std::vector<std::string> split_token(const std::string& s, char delim) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (true) {
+        size_t pos = s.find(delim, start);
+        if (pos == std::string::npos) {
+            out.push_back(s.substr(start));
+            break;
+        }
+        out.push_back(s.substr(start, pos - start));
+        start = pos + 1;
+    }
+    return out;
+}
+
+// Standard (non-URL) base64 decode. Ignores '=' padding and whitespace; silently
+// skips any other out-of-alphabet byte rather than throwing, since callers here treat
+// a garbled result as "verification failed" regardless.
+std::vector<unsigned char> base64_decode(const std::string& input) {
+    static const std::string alphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int table[256];
+    std::fill(std::begin(table), std::end(table), -1);
+    for (size_t i = 0; i < alphabet.size(); ++i) table[static_cast<unsigned char>(alphabet[i])] = static_cast<int>(i);
+
+    std::vector<unsigned char> out;
+    int val = 0, bits = -8;
+    for (unsigned char c : input) {
+        if (c == '=' || std::isspace(c)) continue;
+        int idx = table[c];
+        if (idx == -1) continue;
+        val = (val << 6) + idx;
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<unsigned char>((val >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return out;
+}
+
+// base64url (RFC 4648 §5, no padding) -> standard base64 -> bytes.
+std::vector<unsigned char> base64url_decode(const std::string& input) {
+    std::string s = input;
+    for (char& c : s) {
+        if (c == '-') c = '+';
+        else if (c == '_') c = '/';
+    }
+    switch (s.size() % 4) {
+        case 2: s += "=="; break;
+        case 3: s += "=";  break;
+        default: break;
+    }
+    return base64_decode(s);
+}
+
+std::string sha256_hex(const std::string& data) {
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(data.data()), data.size(), digest);
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(SHA256_DIGEST_LENGTH * 2);
+    for (unsigned char b : digest) {
+        out += hex[(b >> 4) & 0xF];
+        out += hex[b & 0xF];
+    }
+    return out;
+}
+
+// Parses an ISO-8601 UTC timestamp ("YYYY-MM-DDTHH:MM:SS[.fff...][Z]") to a UTC
+// time_t. Only the date/time-of-day fields are read; any fractional-seconds/offset
+// suffix is ignored (the server always emits UTC with a 'Z' suffix here). Implemented
+// by hand rather than via timegm()/_mkgmtime() so it behaves identically across POSIX
+// and MSVC without relying on either's non-standard UTC conversion helper.
+// Returns (time_t)-1 on a malformed string.
+time_t parse_iso8601_utc(const std::string& s) {
+    int year, month, day, hour, minute, second;
+    if (std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute, &second) != 6) {
+        return static_cast<time_t>(-1);
+    }
+    if (month < 1 || month > 12 || day < 1 || day > 31) return static_cast<time_t>(-1);
+
+    static const int cumulative_days[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    auto is_leap = [](int y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); };
+
+    long long days = 0;
+    if (year >= 1970) {
+        for (int y = 1970; y < year; ++y) days += is_leap(y) ? 366 : 365;
+    } else {
+        for (int y = year; y < 1970; ++y) days -= is_leap(y) ? 366 : 365;
+    }
+    days += cumulative_days[month - 1];
+    if (month > 2 && is_leap(year)) days += 1;
+    days += (day - 1);
+
+    long long total_seconds = days * 86400LL + hour * 3600LL + minute * 60LL + second;
+    return static_cast<time_t>(total_seconds);
+}
+
+// RAII deleters so every exit path (including early "invalid" returns) frees whatever
+// OpenSSL handles were actually allocated — no manual free-per-branch bookkeeping.
+struct EvpPkeyDeleter  { void operator()(EVP_PKEY* p)  const { if (p) EVP_PKEY_free(p); } };
+struct EcKeyDeleter    { void operator()(EC_KEY* p)    const { if (p) EC_KEY_free(p); } };
+struct EcdsaSigDeleter { void operator()(ECDSA_SIG* p) const { if (p) ECDSA_SIG_free(p); } };
+using EvpPkeyPtr  = std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>;
+using EcKeyPtr    = std::unique_ptr<EC_KEY, EcKeyDeleter>;
+using EcdsaSigPtr = std::unique_ptr<ECDSA_SIG, EcdsaSigDeleter>;
+
+// Verifies a raw IEEE P1363 (r||s, 32 bytes each) ECDSA P-256/SHA-256 signature over
+// payload_str against an SPKI DER public key. Never throws; any OpenSSL failure
+// (malformed key, malformed signature) is reported as "not valid" rather than crashing
+// or leaking. All OpenSSL resources are owned by RAII wrappers so every return path —
+// including the early-out ones — frees them.
+bool verify_ecdsa_p1363(const std::string& payload_str,
+                        const std::vector<unsigned char>& raw_sig,
+                        const std::vector<unsigned char>& spki_der) {
+    if (raw_sig.size() != 64 || spki_der.empty()) return false;
+
+    const unsigned char* p = spki_der.data();
+    EvpPkeyPtr pkey(d2i_PUBKEY(nullptr, &p, static_cast<long>(spki_der.size())));
+    if (!pkey) return false;
+
+    PC_BEGIN_SUPPRESS_DEPRECATED
+    EcKeyPtr ec_key(EVP_PKEY_get1_EC_KEY(pkey.get()));
+    PC_END_SUPPRESS_DEPRECATED
+    if (!ec_key) return false;
+
+    EcdsaSigPtr sig(ECDSA_SIG_new());
+    if (!sig) return false;
+
+    BIGNUM* r = BN_bin2bn(raw_sig.data(), 32, nullptr);
+    BIGNUM* s = BN_bin2bn(raw_sig.data() + 32, 32, nullptr);
+    if (!r || !s) {
+        if (r) BN_free(r);
+        if (s) BN_free(s);
+        return false;
+    }
+    // ECDSA_SIG_set0 takes ownership of r and s from here on — sig's destructor frees them.
+    ECDSA_SIG_set0(sig.get(), r, s);
+
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(payload_str.data()), payload_str.size(), digest);
+
+    PC_BEGIN_SUPPRESS_DEPRECATED
+    int result = ECDSA_do_verify(digest, SHA256_DIGEST_LENGTH, sig.get(), ec_key.get());
+    PC_END_SUPPRESS_DEPRECATED
+
+    return result == 1;
+}
+
+} // namespace
+
+void PermitClient::populate_offline_payload(OfflineTokenResult& r, const std::string& json) {
+    r.token_id         = get_json_string(json, "tokenId");
+    r.tenant_slug       = get_json_string(json, "tenantSlug");
+    r.tenant_id         = get_json_string(json, "tenantId");
+    r.license_id        = get_json_string(json, "licenseId");
+    r.license_key_hash  = get_json_string(json, "licenseKeyHash");
+    r.device_id         = get_json_string(json, "deviceId");
+    r.device_name       = get_json_string(json, "deviceName");
+    r.product_name      = get_json_string(json, "productName");
+    r.max_activations   = get_json_int(json, "maxActivations");
+    r.issued_at         = get_json_string(json, "issuedAt");
+    r.expires_at        = get_json_string(json, "expiresAt");
+}
+
+std::string PermitClient::serialize_offline_payload(const OfflineTokenResult& r) {
+    std::ostringstream o;
+    o << "{"
+      << "\"tokenId\":\""        << escape_json(r.token_id)        << "\","
+      << "\"tenantSlug\":\""     << escape_json(r.tenant_slug)     << "\","
+      << "\"tenantId\":\""       << escape_json(r.tenant_id)       << "\","
+      << "\"licenseId\":\""      << escape_json(r.license_id)      << "\","
+      << "\"licenseKeyHash\":\"" << escape_json(r.license_key_hash)<< "\","
+      << "\"deviceId\":\""       << escape_json(r.device_id)       << "\","
+      << "\"deviceName\":\""     << escape_json(r.device_name)     << "\","
+      << "\"productName\":\""    << escape_json(r.product_name)    << "\","
+      << "\"maxActivations\":"   << r.max_activations               << ","
+      << "\"issuedAt\":\""       << escape_json(r.issued_at)       << "\","
+      << "\"expiresAt\":\""      << escape_json(r.expires_at)      << "\""
+      << "}";
+    return o.str();
+}
+
+std::string PermitClient::offline_cache_path(const std::string& device_id) {
+    std::string h = sha256_hex(device_id).substr(0, 16);
+    return get_temp_dir() + "/.permitcore_offline_" + h;
+}
+
+OfflineTokenResult PermitClient::verify_offline_token(const std::string& token, const std::string& public_key_base64) {
+    OfflineTokenResult r;
+
+    std::vector<std::string> parts = split_token(token, '.');
+    if (parts.size() != 3 || parts[0] != kOfflineTokenPrefix) {
+        r.message = "Malformed offline token.";
+        return r;
+    }
+
+    try {
+        std::vector<unsigned char> sig_bytes = base64url_decode(parts[2]);
+        std::vector<unsigned char> spki_der  = base64_decode(public_key_base64);
+
+        if (sig_bytes.size() != 64) {
+            r.message = "Malformed offline token signature.";
+            return r;
+        }
+
+        // parts[1] is signed/verified as its own ASCII bytes, not the decoded JSON.
+        if (!verify_ecdsa_p1363(parts[1], sig_bytes, spki_der)) {
+            r.message = "Offline token signature is invalid.";
+            return r;
+        }
+
+        std::vector<unsigned char> json_bytes = base64url_decode(parts[1]);
+        std::string json(json_bytes.begin(), json_bytes.end());
+
+        populate_offline_payload(r, json);
+
+        time_t expires = parse_iso8601_utc(r.expires_at);
+        if (expires == static_cast<time_t>(-1) || expires < std::time(nullptr)) {
+            r.is_valid = false;
+            r.message  = "Offline token has expired.";
+            return r;
+        }
+
+        r.is_valid = true;
+        r.message  = "Offline token is valid.";
+        return r;
+    } catch (...) {
+        OfflineTokenResult err;
+        err.message = "Failed to verify offline token.";
+        return err;
+    }
+}
+
+OfflineTokenResult PermitClient::activate_offline(const std::string& token,
+                                                   const std::string& public_key_base64,
+                                                   const std::string& device_id) {
+    OfflineTokenResult result = verify_offline_token(token, public_key_base64);
+    if (!result.is_valid) return result;
+
+    auto lower = [](std::string v) {
+        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return v;
+    };
+
+    if (result.device_id.empty() || lower(result.device_id) != lower(device_id)) {
+        OfflineTokenResult mismatch;
+        mismatch.message = "Offline token was issued for a different device.";
+        return mismatch;
+    }
+
+    if (enable_offline_cache_) {
+        try {
+            std::ofstream f(offline_cache_path(device_id), std::ios::trunc);
+            if (f) f << serialize_offline_payload(result);
+        } catch (...) {
+            // cache failure must never block normal flow
+        }
+    }
+
+    return result;
+}
+
+OfflineTokenResult PermitClient::validate_offline(const std::string& device_id) {
+    OfflineTokenResult r;
+    try {
+        std::ifstream f(offline_cache_path(device_id));
+        if (!f) {
+            r.message = "No offline activation found for this device.";
+            return r;
+        }
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        std::string json = ss.str();
+        if (json.empty()) {
+            r.message = "No offline activation found for this device.";
+            return r;
+        }
+
+        populate_offline_payload(r, json);
+
+        auto lower = [](std::string v) {
+            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return v;
+        };
+        if (r.device_id.empty() || lower(r.device_id) != lower(device_id)) {
+            OfflineTokenResult mismatch;
+            mismatch.message = "No offline activation found for this device.";
+            return mismatch;
+        }
+
+        time_t expires = parse_iso8601_utc(r.expires_at);
+        if (expires == static_cast<time_t>(-1) || expires < std::time(nullptr)) {
+            r.is_valid = false;
+            r.message  = "Offline activation has expired.";
+            return r;
+        }
+
+        r.is_valid = true;
+        r.message  = "Valid (offline).";
+        return r;
+    } catch (...) {
+        OfflineTokenResult err;
+        err.message = "Corrupt local offline activation.";
+        return err;
+    }
+}
+
+OfflineTokenResult PermitClient::verify_offline_online(const std::string& token) {
+    OfflineTokenResult r;
+    try {
+        std::string url = base_url_ + "/api/v1/offline/verify";
+        std::ostringstream body;
+        body << "{\"token\":\"" << token << "\"}";
+        std::string response = http_post(url, body.str());
+        r.is_valid = get_json_bool(response, "isValid");
+        r.message  = get_json_string(response, "message");
+        return r;
+    } catch (const PermitException&) {
+        r.is_valid = false;
+        r.message  = "Cannot reach license server.";
+        return r;
     }
 }
 

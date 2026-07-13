@@ -2,7 +2,13 @@
 
 Official C++ client for [PermitCore](https://permitcore.net) license management.
 
-**Requirements:** C++17, libcurl (link-time dependency)
+**Requirements:** C++17, libcurl and OpenSSL (`libssl`/`libcrypto`) at link time. OpenSSL is very likely already linked in transitively via libcurl's own TLS backend on most systems, but it's declared as an explicit, direct dependency here (used for offline activation token verification — see below) rather than relied on accidentally.
+
+On Debian/Ubuntu:
+
+```bash
+apt-get install libcurl4-openssl-dev libssl-dev
+```
 
 ---
 
@@ -103,6 +109,63 @@ permitcore::PermitClient client("https://your-instance.com", /* timeout_s */ 10,
 ```
 
 ---
+
+## Offline activation tokens
+
+For apps that need to prove a license is valid with **zero network calls** (e.g. air-gapped
+environments), the server can issue a signed `pc_offline_v1` offline activation token
+(ECDSA P-256 / SHA-256). These four methods verify and manage that token entirely on the
+client:
+
+```cpp
+// Fetch once from GET /api/v1/{tenantSlug}/public-key and keep alongside your app.
+std::string public_key_base64 = "...";
+
+// Verify a token locally — no network I/O, never throws.
+auto result = client.verify_offline_token(token, public_key_base64);
+if (result.is_valid) {
+    std::cout << "Product: " << result.product_name << ", expires " << result.expires_at << "\n";
+}
+
+// Verify + bind to this device, persisting the result to local disk.
+auto activated = client.activate_offline(token, public_key_base64, device_id);
+
+// Later (e.g. every app launch): re-check the persisted activation, no token needed.
+auto revalidated = client.validate_offline(device_id);
+
+// Optional: ask the server to additionally check revocation status (requires network).
+auto online = client.verify_offline_online(token);
+```
+
+- `verify_offline_token(token, public_key_base64)` — `static`. Splits the token, verifies
+  the ECDSA signature (raw IEEE P1363 r||s format, not DER) over the base64url payload
+  string, decodes and parses the payload JSON, and rejects it if `expires_at` is in the
+  past. Never throws — malformed input, a bad signature, or an expired token all just
+  produce `is_valid = false` with a `message`.
+- `activate_offline(token, public_key_base64, device_id)` — calls `verify_offline_token`,
+  case-insensitively checks the token's `device_id` against yours, and on success writes
+  the verified payload to `.permitcore_offline_<hash>` in the OS temp directory (same
+  convention as the grace-period cache, distinct filename prefix).
+- `validate_offline(device_id)` — `static`. Reads that persisted file back (no network,
+  no token required) and re-checks device id + expiry against the current clock.
+- `verify_offline_online(token)` — thin wrapper around `POST /api/v1/offline/verify` for
+  apps that do have connectivity and want the server to also check token revocation,
+  which is impossible to determine purely locally. Returns only `is_valid`/`message`.
+
+### OfflineTokenResult reference
+
+| Field | Type | Description |
+|---|---|---|
+| `is_valid` | `bool` | True if the token verified, matched the device, and hasn't expired |
+| `message` | `std::string` | Human-readable reason/status |
+| `token_id` | `std::string` | Token's own id (for revocation checks) |
+| `tenant_slug` / `tenant_id` | `std::string` | Issuing tenant |
+| `license_id` | `std::string` | License the token was issued for |
+| `license_key_hash` | `std::string` | SHA-256 of the plaintext license key |
+| `device_id` / `device_name` | `std::string` | Device the token is bound to |
+| `product_name` | `std::string` | Product name |
+| `max_activations` | `int` | Max activations at time of issuance |
+| `issued_at` / `expires_at` | `std::string` | ISO 8601 timestamps |
 
 ## Error handling
 

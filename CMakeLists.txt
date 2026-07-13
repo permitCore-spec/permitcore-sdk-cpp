@@ -18,6 +18,14 @@ target_include_directories(permitcore PUBLIC
 find_package(CURL REQUIRED)
 target_link_libraries(permitcore PUBLIC CURL::libcurl)
 
+# OpenSSL is used directly for offline activation token verification (ECDSA P-256 /
+# SHA-256, see permit_client.cpp). This is very likely already present transitively via
+# libcurl's own OpenSSL linkage on most systems, but declaring it explicitly here makes
+# it a direct SDK dependency rather than an accidental one, and keeps the build working
+# on systems where curl is linked against a different TLS backend (e.g. Schannel/LibreSSL).
+find_package(OpenSSL REQUIRED)
+target_link_libraries(permitcore PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+
 # ── Example ───────────────────────────────────────────────────────────────────
 
 add_executable(example_validate examples/validate_example.cpp)

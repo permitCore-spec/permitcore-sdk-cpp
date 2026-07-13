@@ -32,6 +32,28 @@ struct MeterResult {
     std::string message;
 };
 
+/**
+ * Result of verifying/loading a `pc_offline_v1` offline activation token (see
+ * PermitClient::verify_offline_token). When is_valid is false, only `message` is
+ * meaningful — the other fields may be empty/default even if the token was well-formed
+ * (e.g. an expired token still fails, deliberately, without asserting its own payload).
+ */
+struct OfflineTokenResult {
+    bool        is_valid   = false;
+    std::string message;
+    std::string token_id;
+    std::string tenant_slug;
+    std::string tenant_id;
+    std::string license_id;
+    std::string license_key_hash;
+    std::string device_id;
+    std::string device_name;      // empty if the token has none
+    std::string product_name;
+    int         max_activations = 0;
+    std::string issued_at;        // ISO 8601
+    std::string expires_at;       // ISO 8601
+};
+
 // ── Request types ─────────────────────────────────────────────────────────────
 
 struct ActivateOptions {
@@ -101,6 +123,46 @@ public:
                       const std::string& event_name,
                       int quantity = 1);
 
+    // ── Offline activation tokens ────────────────────────────────────────
+    //
+    // Server-side signs a `pc_offline_v1.<base64url(payload)>.<base64url(sig)>` token
+    // (ECDSA P-256, SHA-256, IEEE P1363 raw r||s signature — see
+    // PermitCore.Infrastructure.Services.OfflineActivationService) so an app can prove
+    // a license is valid with zero network calls. `publicKeyBase64` is the tenant's
+    // SPKI DER public key, base64-encoded, as returned by
+    // GET /api/v1/{tenantSlug}/public-key.
+
+    /**
+     * Verifies an offline activation token entirely locally — no network I/O. Never
+     * throws: malformed input, an invalid signature, or an expired token all just
+     * produce a result with is_valid = false and a human-readable message.
+     */
+    static OfflineTokenResult verify_offline_token(const std::string& token,
+                                                     const std::string& public_key_base64);
+
+    /**
+     * Verifies an offline token (see verify_offline_token), additionally confirms it
+     * was issued for `device_id` (case-insensitive), and on success persists the
+     * verified payload to local disk so a later validate_offline() call can re-check
+     * it with zero network calls (e.g. on every app launch).
+     */
+    OfflineTokenResult activate_offline(const std::string& token,
+                                        const std::string& public_key_base64,
+                                        const std::string& device_id);
+
+    /**
+     * Re-checks a previously activate_offline()-persisted token against the local
+     * clock and device id. No network call, no token needed.
+     */
+    static OfflineTokenResult validate_offline(const std::string& device_id);
+
+    /**
+     * Thin online wrapper around POST /api/v1/offline/verify — lets the server
+     * additionally check token revocation status, which is impossible to verify
+     * purely locally. Not required for offline use.
+     */
+    OfflineTokenResult verify_offline_online(const std::string& token);
+
 private:
     std::string base_url_;
     long        timeout_s_;
@@ -121,6 +183,11 @@ private:
     std::optional<ValidateResult> load_from_cache(const std::string& license_key);
     static std::string cache_path(const std::string& license_key);
     static std::string serialize_validate(const ValidateResult& r);
+
+    // Offline token internals (need access to the private JSON helpers above)
+    static void        populate_offline_payload(OfflineTokenResult& r, const std::string& json);
+    static std::string serialize_offline_payload(const OfflineTokenResult& r);
+    static std::string offline_cache_path(const std::string& device_id);
 };
 
 } // namespace permitcore
