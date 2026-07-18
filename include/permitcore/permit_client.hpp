@@ -177,6 +177,8 @@ private:
     static std::string    get_json_string(const std::string& json, const std::string& key);
     static bool           get_json_bool(const std::string& json, const std::string& key);
     static int            get_json_int(const std::string& json, const std::string& key);
+    static std::vector<std::string>            get_json_string_array(const std::string& json, const std::string& key);
+    static std::map<std::string, std::string>  get_json_string_map(const std::string& json, const std::string& key);
 
     // Offline grace-period cache
     void        save_to_cache(const std::string& license_key, const ValidateResult& result);

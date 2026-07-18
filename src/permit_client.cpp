@@ -44,6 +44,33 @@ static size_t write_callback(char* ptr, size_t size, size_t nmemb, void* userdat
     return size * nmemb;
 }
 
+// Escapes a string for safe embedding as a JSON string value in an outgoing request body.
+// Caller-supplied values (device_id, device_name, version) have no server-side charset
+// constraint, so a value containing '"' or '\' would otherwise produce malformed JSON or
+// let an attacker inject extra fields into the request body.
+static std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[7];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    return out;
+}
+
 // ── Construction ──────────────────────────────────────────────────────────────
 
 PermitClient::PermitClient(std::string base_url, long timeout_s, bool enable_offline_cache)
@@ -64,8 +91,8 @@ ValidateResult PermitClient::validate(const std::string& license_key, const std:
     // [S-Log] POST body keeps the plaintext key out of access logs, browser history, and CDN caches.
     std::string url = base_url_ + "/api/v1/validate";
     std::ostringstream body;
-    body << "{\"licenseKey\":\"" << license_key << "\"";
-    if (!version.empty()) body << ",\"version\":\"" << version << "\"";
+    body << "{\"licenseKey\":\"" << json_escape(license_key) << "\"";
+    if (!version.empty()) body << ",\"version\":\"" << json_escape(version) << "\"";
     body << "}";
 
     try {
@@ -93,11 +120,11 @@ ValidateResult PermitClient::activate(const std::string& license_key, const Acti
         std::string nonce = get_json_string(http_get(base_url_ + "/api/v1/nonce"), "nonce");
 
         std::ostringstream body;
-        body << "{\"licenseKey\":\"" << license_key << "\"";
-        if (!opts.device_id.empty())   body << ",\"deviceId\":\""   << opts.device_id   << "\"";
-        if (!opts.device_name.empty()) body << ",\"deviceName\":\"" << opts.device_name << "\"";
-        if (!opts.version.empty())     body << ",\"version\":\""    << opts.version     << "\"";
-        body << ",\"nonce\":\"" << nonce << "\"";
+        body << "{\"licenseKey\":\"" << json_escape(license_key) << "\"";
+        if (!opts.device_id.empty())   body << ",\"deviceId\":\""   << json_escape(opts.device_id)   << "\"";
+        if (!opts.device_name.empty()) body << ",\"deviceName\":\"" << json_escape(opts.device_name) << "\"";
+        if (!opts.version.empty())     body << ",\"version\":\""    << json_escape(opts.version)     << "\"";
+        body << ",\"nonce\":\"" << json_escape(nonce) << "\"";
         body << "}";
 
         ValidateResult r = parse_validate(http_post(url, body.str()));
@@ -122,8 +149,8 @@ MeterResult PermitClient::meter(const std::string& license_key,
 {
     std::string url = base_url_ + "/api/v1/meter";
     std::ostringstream body;
-    body << "{\"licenseKey\":\"" << license_key << "\""
-         << ",\"eventName\":\""  << event_name  << "\""
+    body << "{\"licenseKey\":\"" << json_escape(license_key) << "\""
+         << ",\"eventName\":\""  << json_escape(event_name)  << "\""
          << ",\"quantity\":"     << quantity    << "}";
     std::string response = http_post(url, body.str());
     return parse_meter(response);
@@ -291,6 +318,70 @@ int PermitClient::get_json_int(const std::string& json, const std::string& key) 
     return num.empty() ? 0 : std::stoi(num);
 }
 
+// Scans a JSON string literal starting at `pos` (which must point at the opening quote),
+// returning the unescaped value and advancing `pos` to just past the closing quote.
+// Returns false (leaving pos unchanged) if `pos` isn't at a '"'.
+namespace {
+bool scan_json_string(const std::string& json, size_t& pos, std::string& out) {
+    if (pos >= json.size() || json[pos] != '"') return false;
+    ++pos;
+    size_t start = pos;
+    while (pos < json.size()) {
+        if (json[pos] == '\\') { pos += 2; continue; }
+        if (json[pos] == '"') break;
+        ++pos;
+    }
+    out = json_unescape(json.substr(start, pos - start));
+    if (pos < json.size()) ++pos; // skip closing quote
+    return true;
+}
+} // namespace
+
+std::vector<std::string> PermitClient::get_json_string_array(const std::string& json, const std::string& key) {
+    std::string search = "\"" + key + "\":";
+    auto pos = json.find(search);
+    if (pos == std::string::npos) return {};
+    pos += search.size();
+    while (pos < json.size() && std::isspace((unsigned char)json[pos])) ++pos;
+    if (pos >= json.size() || json[pos] != '[') return {}; // null, missing, or malformed
+
+    std::vector<std::string> out;
+    ++pos;
+    while (pos < json.size() && json[pos] != ']') {
+        while (pos < json.size() && (std::isspace((unsigned char)json[pos]) || json[pos] == ',')) ++pos;
+        if (pos >= json.size() || json[pos] == ']') break;
+        std::string item;
+        if (!scan_json_string(json, pos, item)) break; // only string elements are supported
+        out.push_back(item);
+    }
+    return out;
+}
+
+std::map<std::string, std::string> PermitClient::get_json_string_map(const std::string& json, const std::string& key) {
+    std::string search = "\"" + key + "\":";
+    auto pos = json.find(search);
+    if (pos == std::string::npos) return {};
+    pos += search.size();
+    while (pos < json.size() && std::isspace((unsigned char)json[pos])) ++pos;
+    if (pos >= json.size() || json[pos] != '{') return {}; // null, missing, or malformed
+
+    std::map<std::string, std::string> out;
+    ++pos;
+    while (pos < json.size() && json[pos] != '}') {
+        while (pos < json.size() && (std::isspace((unsigned char)json[pos]) || json[pos] == ',')) ++pos;
+        if (pos >= json.size() || json[pos] == '}') break;
+
+        std::string map_key;
+        if (!scan_json_string(json, pos, map_key)) break;
+        while (pos < json.size() && (std::isspace((unsigned char)json[pos]) || json[pos] == ':')) ++pos;
+
+        std::string map_val;
+        if (!scan_json_string(json, pos, map_val)) break; // only string values are supported
+        out[map_key] = map_val;
+    }
+    return out;
+}
+
 ValidateResult PermitClient::parse_validate(const std::string& json) {
     ValidateResult r;
     r.is_valid              = get_json_bool(json, "isValid");
@@ -299,6 +390,8 @@ ValidateResult PermitClient::parse_validate(const std::string& json) {
     r.expires_at            = get_json_string(json, "expiresAt");
     r.message               = get_json_string(json, "message");
     r.vendor_warning        = get_json_string(json, "vendorWarning");
+    r.features              = get_json_string_array(json, "features");
+    r.custom_fields         = get_json_string_map(json, "customFields");
     r.is_trial              = get_json_bool(json, "isTrial");
     r.trial_days_remaining  = get_json_int(json, "trialDaysRemaining");
     r.node_locked           = get_json_bool(json, "nodeLocked");
@@ -745,7 +838,7 @@ OfflineTokenResult PermitClient::verify_offline_online(const std::string& token)
     try {
         std::string url = base_url_ + "/api/v1/offline/verify";
         std::ostringstream body;
-        body << "{\"token\":\"" << token << "\"}";
+        body << "{\"token\":\"" << json_escape(token) << "\"}";
         std::string response = http_post(url, body.str());
         r.is_valid = get_json_bool(response, "isValid");
         r.message  = get_json_string(response, "message");

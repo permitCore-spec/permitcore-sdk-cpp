@@ -182,6 +182,7 @@ auto online = client.verify_offline_online(token);
 | `remaining_activations` | `int` | Slots left before max activations is reached |
 | `expires_at` | `std::string` | ISO 8601 expiry date, empty if perpetual |
 | `features` | `std::vector<std::string>` | Feature flag list |
+| `custom_fields` | `std::map<std::string, std::string>` | Arbitrary key/value metadata set on the license |
 | `is_trial` | `bool` | True for trial licenses |
 | `trial_days_remaining` | `int` | Days until trial expires |
 | `node_locked` | `bool` | True if bound to a specific device |
