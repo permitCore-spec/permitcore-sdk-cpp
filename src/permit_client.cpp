@@ -179,14 +179,94 @@ std::string PermitClient::http_post(const std::string& url, const std::string& b
 
 // ── Minimal JSON extraction (no dependency on a JSON library) ─────────────────
 
+namespace {
+
+// Appends the UTF-8 encoding of a Unicode code point (handling \uXXXX / surrogate
+// pairs from JSON string escapes).
+void append_utf8(std::string& out, unsigned int cp) {
+    if (cp <= 0x7F) {
+        out += static_cast<char>(cp);
+    } else if (cp <= 0x7FF) {
+        out += static_cast<char>(0xC0 | (cp >> 6));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp <= 0xFFFF) {
+        out += static_cast<char>(0xE0 | (cp >> 12));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        out += static_cast<char>(0xF0 | (cp >> 18));
+        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+}
+
+unsigned int hex4(const std::string& s, size_t pos) {
+    return static_cast<unsigned int>(std::stoul(s.substr(pos, 4), nullptr, 16));
+}
+
+// Unescapes a raw JSON string body (the bytes between the opening and closing
+// quotes, as found by a hand-scan) per RFC 8259 §7: \", \\, \/, \b, \f, \n, \r,
+// \t, and \uXXXX (including surrogate pairs). Server JSON responses use the
+// default System.Text.Json encoder, which conservatively escapes characters like
+// '+' as + — a naive substring copy would leave that escape sequence intact
+// and corrupt any base64 value (public keys, tokens, signatures) that contains it.
+std::string json_unescape(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] != '\\' || i + 1 >= raw.size()) { out += raw[i]; continue; }
+        char esc = raw[++i];
+        switch (esc) {
+            case '"':  out += '"';  break;
+            case '\\': out += '\\'; break;
+            case '/':  out += '/';  break;
+            case 'b':  out += '\b'; break;
+            case 'f':  out += '\f'; break;
+            case 'n':  out += '\n'; break;
+            case 'r':  out += '\r'; break;
+            case 't':  out += '\t'; break;
+            case 'u':
+                if (i + 4 < raw.size()) {
+                    unsigned int cp = hex4(raw, i + 1);
+                    i += 4;
+                    // High surrogate followed by a low surrogate -> combine into one code point.
+                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < raw.size() &&
+                        raw[i + 1] == '\\' && raw[i + 2] == 'u') {
+                        unsigned int low = hex4(raw, i + 3);
+                        if (low >= 0xDC00 && low <= 0xDFFF) {
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                            i += 6;
+                        }
+                    }
+                    append_utf8(out, cp);
+                }
+                break;
+            default: out += esc; break;
+        }
+    }
+    return out;
+}
+
+} // namespace
+
 std::string PermitClient::get_json_string(const std::string& json, const std::string& key) {
     std::string search = "\"" + key + "\":\"";
     auto pos = json.find(search);
     if (pos == std::string::npos) return {};
     pos += search.size();
-    auto end = json.find('"', pos);
-    if (end == std::string::npos) return {};
-    return json.substr(pos, end - pos);
+
+    // Scan for the terminating unescaped quote — a naive json.find('"', pos) would
+    // stop early at an escaped \" inside the value.
+    size_t end = pos;
+    while (end < json.size()) {
+        if (json[end] == '\\') { end += 2; continue; }
+        if (json[end] == '"') break;
+        ++end;
+    }
+    if (end >= json.size()) return {};
+
+    return json_unescape(json.substr(pos, end - pos));
 }
 
 bool PermitClient::get_json_bool(const std::string& json, const std::string& key) {
