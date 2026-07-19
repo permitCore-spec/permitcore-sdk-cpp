@@ -1,6 +1,6 @@
 # PermitCore C++ SDK
 
-Official C++ client for [PermitCore](https://permitcore.net) license management.
+Official C++ client for [PermitCore](https://permitcore.dev) license management.
 
 **Requirements:** C++17, libcurl and OpenSSL (`libssl`/`libcrypto`) at link time. OpenSSL is very likely already linked in transitively via libcurl's own TLS backend on most systems, but it's declared as an explicit, direct dependency here (used for offline activation token verification — see below) rather than relied on accidentally.
 
