@@ -25,6 +25,15 @@ struct ValidateResult {
     std::string min_version;
     std::string max_version;
     bool        is_offline           = false; // true when served from local cache (server unreachable)
+
+    /**
+     * ECDSA-signed `pc_grace_v1` offline grace-cache token from the server response
+     * (empty unless the license has an offline grace period configured and this call
+     * succeeded). validate()/activate() already verify and persist this automatically —
+     * see PermitClient::verify_grace_cache_token. Not populated on results served from
+     * cache (is_offline == true).
+     */
+    std::string offline_cache_token;
 };
 
 struct MeterResult {
@@ -54,6 +63,40 @@ struct OfflineTokenResult {
     std::string expires_at;       // ISO 8601
 };
 
+/**
+ * The verified contents of a `pc_grace_v1` offline grace-cache token (see
+ * PermitClient::verify_grace_cache_token). Only meaningful when the enclosing
+ * GraceCacheResult::is_valid is true (still populated, best-effort, on an expired
+ * token so a caller can see what it was — but NOT on a malformed token or bad
+ * signature, matching PermitCoreClient.cs's GraceCacheResult.Payload nullability).
+ */
+struct GraceCachePayload {
+    int         version                = 1;
+    std::string tenant_slug;
+    std::string kid;                     // empty if none
+    std::string license_key_hash;
+    std::string device_id;               // empty if none
+    bool        is_valid                = false; // the license's own validity, NOT token-verification success
+    std::string product_name;            // empty if none
+    std::vector<std::string> features;
+    int         remaining_activations   = 0;
+    std::string expires_at;              // ISO 8601, empty if none
+    std::string issued_at;               // ISO 8601
+    std::string valid_until;             // ISO 8601 — grace-cache expiry; checked by verify_grace_cache_token
+};
+
+/**
+ * Result of verifying a `pc_grace_v1` offline grace-cache token (see
+ * PermitClient::verify_grace_cache_token). is_valid here means "signature verified
+ * and grace period not expired" — distinct from payload->is_valid, which is the
+ * license's own validity at time of issuance.
+ */
+struct GraceCacheResult {
+    bool        is_valid = false;
+    std::string message;
+    std::optional<GraceCachePayload> payload;
+};
+
 // ── Request types ─────────────────────────────────────────────────────────────
 
 struct ActivateOptions {
@@ -81,10 +124,14 @@ public:
  *   auto result = client.validate("PERMIT-XXXX-XXXX-XXXX-XXXX");
  *   if (result.is_valid) { ... }
  *
- * Offline grace period: when a license's offline_grace_days is set, successful
- * validate/activate results are cached to a local temp file. If a later call
- * cannot reach the server, the cached result is returned instead (is_offline
- * is true) until the grace period expires. Disable via enable_offline_cache.
+ * Offline grace period: when a license's offline grace period is configured, the
+ * server includes a signed `pc_grace_v1` token (offline_cache_token) in successful
+ * validate/activate results. The SDK fetches the tenant's public key, verifies the
+ * token, and only then persists {token, public key} to a local temp file. If a later
+ * call cannot reach the server, the cache is re-verified locally (no network call)
+ * and the result is returned instead (is_offline is true) until the grace period
+ * expires. This ECDSA signing is what prevents a hand-edited cache file from granting
+ * bogus "valid" access — see verify_grace_cache_token. Disable via enable_offline_cache.
  */
 class PermitClient {
 public:
@@ -163,6 +210,23 @@ public:
      */
     OfflineTokenResult verify_offline_online(const std::string& token);
 
+    // ── Offline grace-period cache tokens ────────────────────────────────
+    //
+    // Server-side signs a `pc_grace_v1.<base64url(payload)>.<base64url(sig)>` token
+    // (ECDSA P-256, SHA-256, IEEE P1363 raw r||s — same convention as pc_offline_v1
+    // above) inside validate()/activate() responses whenever the license has an
+    // offline grace period configured. validate()/activate() already verify and
+    // persist this automatically; verify_grace_cache_token is exposed for custom
+    // integrations that want to manage their own cache around the same primitive.
+
+    /**
+     * Verifies a pc_grace_v1 offline grace-cache token entirely locally — no network
+     * I/O. Never throws: malformed input, an invalid signature, or an expired grace
+     * period all just produce a result with is_valid = false and a message.
+     */
+    static GraceCacheResult verify_grace_cache_token(const std::string& token,
+                                                      const std::string& public_key_base64);
+
 private:
     std::string base_url_;
     long        timeout_s_;
@@ -180,11 +244,19 @@ private:
     static std::vector<std::string>            get_json_string_array(const std::string& json, const std::string& key);
     static std::map<std::string, std::string>  get_json_string_map(const std::string& json, const std::string& key);
 
-    // Offline grace-period cache
+    // Offline grace-period cache — save_to_cache fetches the tenant's public key (network
+    // call) and verifies before persisting; load_from_cache re-verifies from disk only
+    // (no network). See verify_grace_cache_token.
     void        save_to_cache(const std::string& license_key, const ValidateResult& result);
     std::optional<ValidateResult> load_from_cache(const std::string& license_key);
     static std::string cache_path(const std::string& license_key);
-    static std::string serialize_validate(const ValidateResult& r);
+
+    // Grace-cache token internals (need access to the private JSON helpers above)
+    static GraceCachePayload   populate_grace_payload(const std::string& json);
+    // Reads only `tenantSlug` out of the token's payload WITHOUT verifying the signature —
+    // safe because it's only used to pick which tenant's public-key endpoint to fetch.
+    // verify_grace_cache_token is what actually establishes trust before anything persists.
+    static std::optional<std::string> extract_unverified_tenant_slug(const std::string& token);
 
     // Offline token internals (need access to the private JSON helpers above)
     static void        populate_offline_payload(OfflineTokenResult& r, const std::string& json);

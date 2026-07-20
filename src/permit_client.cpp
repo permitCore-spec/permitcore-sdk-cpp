@@ -398,6 +398,7 @@ ValidateResult PermitClient::parse_validate(const std::string& json) {
     r.offline_grace_days    = get_json_int(json, "offlineGraceDays");
     r.min_version           = get_json_string(json, "minVersion");
     r.max_version           = get_json_string(json, "maxVersion");
+    r.offline_cache_token   = get_json_string(json, "offlineCacheToken");
     return r;
 }
 
@@ -445,25 +446,6 @@ static std::string get_temp_dir() {
 #endif
 }
 
-std::string PermitClient::serialize_validate(const ValidateResult& r) {
-    std::ostringstream o;
-    o << "{"
-      << "\"isValid\":"              << (r.is_valid ? "true" : "false") << ","
-      << "\"productName\":\""        << escape_json(r.product_name)    << "\","
-      << "\"remainingActivations\":" << r.remaining_activations        << ","
-      << "\"expiresAt\":\""          << escape_json(r.expires_at)      << "\","
-      << "\"message\":\""            << escape_json(r.message)         << "\","
-      << "\"vendorWarning\":\""      << escape_json(r.vendor_warning)  << "\","
-      << "\"isTrial\":"              << (r.is_trial ? "true" : "false") << ","
-      << "\"trialDaysRemaining\":"   << r.trial_days_remaining         << ","
-      << "\"nodeLocked\":"           << (r.node_locked ? "true" : "false") << ","
-      << "\"offlineGraceDays\":"     << r.offline_grace_days           << ","
-      << "\"minVersion\":\""         << escape_json(r.min_version)     << "\","
-      << "\"maxVersion\":\""         << escape_json(r.max_version)     << "\""
-      << "}";
-    return o.str();
-}
-
 std::string PermitClient::cache_path(const std::string& license_key) {
     size_t hash = std::hash<std::string>{}(license_key);
     std::ostringstream oss;
@@ -471,14 +453,29 @@ std::string PermitClient::cache_path(const std::string& license_key) {
     return oss.str();
 }
 
+// [S-Grace1] Cache the SIGNED token, not the raw response — the server only issues
+// offlineCacheToken when a grace period is configured, so an empty token here already
+// means "nothing to cache," same as the old offline_grace_days check this replaces.
 void PermitClient::save_to_cache(const std::string& license_key, const ValidateResult& result) {
-    if (!enable_offline_cache_ || result.offline_grace_days <= 0) return;
+    if (!enable_offline_cache_ || result.offline_cache_token.empty()) return;
     try {
-        long long valid_until = static_cast<long long>(std::time(nullptr))
-            + static_cast<long long>(result.offline_grace_days) * 86400;
+        auto tenant_slug = extract_unverified_tenant_slug(result.offline_cache_token);
+        if (!tenant_slug) return;
+
+        std::string pub_key_json = http_get(base_url_ + "/api/v1/" + url_encode(*tenant_slug) + "/public-key");
+        std::string public_key   = get_json_string(pub_key_json, "publicKey");
+        if (public_key.empty()) return;
+
+        // Verify before persisting anything — never cache a token this SDK can't itself
+        // verify later; that would just recreate the old "trust an opaque file" problem
+        // the signing was introduced to fix.
+        GraceCacheResult check = verify_grace_cache_token(result.offline_cache_token, public_key);
+        if (!check.is_valid) return;
+
         std::ofstream f(cache_path(license_key), std::ios::trunc);
         if (!f) return;
-        f << "{\"validUntil\":" << valid_until << ",\"result\":" << serialize_validate(result) << "}";
+        f << "{\"token\":\"" << escape_json(result.offline_cache_token)
+          << "\",\"publicKey\":\"" << escape_json(public_key) << "\"}";
     } catch (...) {
         // cache failure must never block normal flow
     }
@@ -494,18 +491,25 @@ std::optional<ValidateResult> PermitClient::load_from_cache(const std::string& l
         std::string json = ss.str();
         if (json.empty()) return std::nullopt;
 
-        auto pos = json.find("\"validUntil\":");
-        if (pos == std::string::npos) return std::nullopt;
-        pos += std::string("\"validUntil\":").size();
-        std::string num;
-        while (pos < json.size() && std::isdigit((unsigned char)json[pos])) num += json[pos++];
-        if (num.empty()) return std::nullopt;
-        long long valid_until = std::stoll(num);
-        if (valid_until < static_cast<long long>(std::time(nullptr))) return std::nullopt;
+        std::string token      = get_json_string(json, "token");
+        std::string public_key = get_json_string(json, "publicKey");
+        if (token.empty() || public_key.empty()) return std::nullopt;
 
-        ValidateResult r = parse_validate(json);
-        r.is_offline = true;
-        r.message    = "Offline mode — cached result";
+        // No network call here — verification uses only the public key persisted alongside
+        // the token at save time. This is the entire point: a hand-edited cache file (or one
+        // copied to another machine) fails ECDSA verification instead of silently working.
+        GraceCacheResult check = verify_grace_cache_token(token, public_key);
+        if (!check.is_valid || !check.payload) return std::nullopt;
+
+        const GraceCachePayload& p = *check.payload;
+        ValidateResult r;
+        r.is_valid              = p.is_valid;
+        r.product_name          = p.product_name;
+        r.remaining_activations = p.remaining_activations;
+        r.expires_at            = p.expires_at;
+        r.features              = p.features;
+        r.is_offline            = true;
+        r.message               = "Offline mode — valid until " + p.valid_until + " (cryptographically verified)";
         return r;
     } catch (...) {
         return std::nullopt;
@@ -523,6 +527,7 @@ std::optional<ValidateResult> PermitClient::load_from_cache(const std::string& l
 namespace {
 
 const char* kOfflineTokenPrefix = "pc_offline_v1";
+const char* kGraceCacheTokenPrefix = "pc_grace_v1";
 
 std::vector<std::string> split_token(const std::string& s, char delim) {
     std::vector<std::string> out;
@@ -847,6 +852,98 @@ OfflineTokenResult PermitClient::verify_offline_online(const std::string& token)
         r.is_valid = false;
         r.message  = "Cannot reach license server.";
         return r;
+    }
+}
+
+// ── Offline grace-period cache tokens ──────────────────────────────────────────
+//
+// Token format: pc_grace_v1.<base64url(payload_json)>.<base64url(signature)>
+// Same byte-handling convention as pc_offline_v1 above: the signed/verified bytes
+// are the UTF-8 ASCII bytes of the base64url PAYLOAD STRING (parts[1] as text), not
+// the decoded JSON. Signature is ECDSA P-256/SHA-256, raw IEEE P1363 (r[32]||s[32]),
+// not DER — matching .NET's ECDsa.SignData/VerifyData on the server
+// (OfflineActivationService.VerifyGraceCache / the code that issues offlineCacheToken).
+
+GraceCachePayload PermitClient::populate_grace_payload(const std::string& json) {
+    GraceCachePayload p;
+    p.version               = get_json_int(json, "version");
+    p.tenant_slug           = get_json_string(json, "tenantSlug");
+    p.kid                   = get_json_string(json, "kid");
+    p.license_key_hash      = get_json_string(json, "licenseKeyHash");
+    p.device_id             = get_json_string(json, "deviceId");
+    p.is_valid              = get_json_bool(json, "isValid");
+    p.product_name          = get_json_string(json, "productName");
+    p.features              = get_json_string_array(json, "features");
+    p.remaining_activations = get_json_int(json, "remainingActivations");
+    p.expires_at            = get_json_string(json, "expiresAt");
+    p.issued_at              = get_json_string(json, "issuedAt");
+    p.valid_until            = get_json_string(json, "validUntil");
+    return p;
+}
+
+GraceCacheResult PermitClient::verify_grace_cache_token(const std::string& token, const std::string& public_key_base64) {
+    GraceCacheResult r;
+
+    std::vector<std::string> parts = split_token(token, '.');
+    if (parts.size() != 3 || parts[0] != kGraceCacheTokenPrefix) {
+        r.message = "Malformed token.";
+        return r;
+    }
+
+    try {
+        std::vector<unsigned char> sig_bytes = base64url_decode(parts[2]);
+        std::vector<unsigned char> spki_der  = base64_decode(public_key_base64);
+
+        if (sig_bytes.size() != 64) {
+            r.message = "Invalid signature.";
+            return r;
+        }
+
+        // parts[1] is signed/verified as its own ASCII bytes, not the decoded JSON.
+        if (!verify_ecdsa_p1363(parts[1], sig_bytes, spki_der)) {
+            r.message = "Invalid signature.";
+            return r;
+        }
+
+        std::vector<unsigned char> json_bytes = base64url_decode(parts[1]);
+        std::string json(json_bytes.begin(), json_bytes.end());
+
+        GraceCachePayload payload = populate_grace_payload(json);
+
+        time_t valid_until = parse_iso8601_utc(payload.valid_until);
+        if (valid_until == static_cast<time_t>(-1) || valid_until < std::time(nullptr)) {
+            r.is_valid = false;
+            r.message  = "Grace period expired.";
+            r.payload  = payload;
+            return r;
+        }
+
+        r.is_valid = true;
+        r.message  = "Valid.";
+        r.payload  = payload;
+        return r;
+    } catch (...) {
+        GraceCacheResult err;
+        err.message = "Invalid or corrupt token.";
+        return err;
+    }
+}
+
+// Reads only the `tenantSlug` field out of the token's payload, WITHOUT verifying the
+// signature — safe to do because it's only used to pick which tenant's public-key
+// endpoint to fetch. The subsequent verify_grace_cache_token call is what actually
+// establishes trust before anything gets persisted to disk.
+std::optional<std::string> PermitClient::extract_unverified_tenant_slug(const std::string& token) {
+    std::vector<std::string> parts = split_token(token, '.');
+    if (parts.size() != 3 || parts[0] != kGraceCacheTokenPrefix) return std::nullopt;
+    try {
+        std::vector<unsigned char> json_bytes = base64url_decode(parts[1]);
+        std::string json(json_bytes.begin(), json_bytes.end());
+        std::string slug = get_json_string(json, "tenantSlug");
+        if (slug.empty()) return std::nullopt;
+        return slug;
+    } catch (...) {
+        return std::nullopt;
     }
 }
 

@@ -50,7 +50,7 @@ auto result = client.validate(license_key);
 auto result = client.validate(license_key, "2.3.1");
 ```
 
-`validate()` sends the key as a `POST` body (never in the URL) and never consumes an activation slot. On a network failure it falls back to the local disk cache automatically, as long as the license has `offline_grace_days` configured — it only throws `PermitException` when the server is unreachable **and** no usable cache exists.
+`validate()` sends the key as a `POST` body (never in the URL) and never consumes an activation slot. On a network failure it falls back to the local disk cache automatically, as long as the license has an offline grace period configured — it only throws `PermitException` when the server is unreachable **and** no usable cache exists.
 
 ---
 
@@ -85,7 +85,7 @@ if (meter.recorded) { ... }
 
 ## Offline grace period
 
-When `offline_grace_days` is set on the license, every successful `validate()`/`activate()` result is cached locally. If a later call cannot reach the server, the cached result is returned instead — check `result.is_offline`:
+When a license has an offline grace period configured, every successful `validate()`/`activate()` response includes a server-signed `pc_grace_v1` token (`result.offline_cache_token`, ECDSA P-256/SHA-256, IEEE P1363 — same convention as the `pc_offline_v1` tokens below). The SDK fetches the tenant's public key from `GET /api/v1/{tenantSlug}/public-key`, verifies the token, and — only if it verifies — persists `{token, publicKey}` to a local temp file. If a later call cannot reach the server, the cache is re-verified **locally, no network call**, and the result is returned instead — check `result.is_offline`:
 
 ```cpp
 auto result = client.validate(license_key);
@@ -100,7 +100,7 @@ if (result.is_offline) {
 }
 ```
 
-The cache is stored in the OS temp directory (`%TEMP%` on Windows, `$TMPDIR`/`/tmp` on POSIX) as `.permitcore_cache_<hash>`. It expires once `offline_grace_days` has elapsed since the last successful check.
+The cache is stored in the OS temp directory (`%TEMP%` on Windows, `$TMPDIR`/`/tmp` on POSIX) as `.permitcore_cache_<hash>`. Because it's signed, hand-editing or copying the file to another machine doesn't grant access — it just fails ECDSA verification and the SDK falls through to "cannot reach license server." It expires once the token's grace period (`validUntil`) has elapsed. Any failure while fetching the public key, verifying, or persisting is silent and never blocks the normal online flow — see `PermitClient::verify_grace_cache_token` for the underlying primitive if you want to build a custom cache around it.
 
 Disable it via the constructor:
 
@@ -191,6 +191,7 @@ auto online = client.verify_offline_online(token);
 | `vendor_warning` | `std::string` | Non-fatal message from the vendor |
 | `message` | `std::string` | Reason when `is_valid = false` |
 | `is_offline` | `bool` | True when result came from local cache |
+| `offline_cache_token` | `std::string` | Signed `pc_grace_v1` token; empty unless an offline grace period is configured. Verified and cached automatically — see [Offline grace period](#offline-grace-period). |
 
 ## License
 
