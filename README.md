@@ -193,6 +193,21 @@ auto online = client.verify_offline_online(token);
 | `is_offline` | `bool` | True when result came from local cache |
 | `offline_cache_token` | `std::string` | Signed `pc_grace_v1` token; empty unless an offline grace period is configured. Verified and cached automatically — see [Offline grace period](#offline-grace-period). |
 
+## Testing
+
+`tests/test_vectors.cpp` runs this SDK's `verify_offline_token`/`verify_grace_cache_token`
+against the shared cross-SDK protocol test-vector suite (`SDKs/test-vectors/vectors.json`,
+CTO review F-27) that every PermitCore SDK verifies identically — fixed, pre-signed
+`pc_offline_v1`/`pc_grace_v1` tokens covering a valid token, an expired one, a bad
+signature, a tampered payload, a wrong prefix, and a malformed token. No test framework
+is vendored; it's a small dependency-free executable that `ctest` runs by exit code.
+
+```bash
+cmake -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
 ## License
 
 MIT
