@@ -399,6 +399,7 @@ ValidateResult PermitClient::parse_validate(const std::string& json) {
     r.min_version           = get_json_string(json, "minVersion");
     r.max_version           = get_json_string(json, "maxVersion");
     r.offline_cache_token   = get_json_string(json, "offlineCacheToken");
+    r.error_code            = get_json_string(json, "errorCode");
     return r;
 }
 

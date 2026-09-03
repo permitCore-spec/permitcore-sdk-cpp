@@ -27,6 +27,13 @@ struct ValidateResult {
     bool        is_offline           = false; // true when served from local cache (server unreachable)
 
     /**
+     * [QA-040 fix] Stable, machine-readable failure reason (e.g. "NotFound", "SeatsExhausted",
+     * "Expired") — empty on success. `message` stays free-text for display; use this for
+     * programmatic branching instead, since message wording may change.
+     */
+    std::string error_code;
+
+    /**
      * ECDSA-signed `pc_grace_v1` offline grace-cache token from the server response
      * (empty unless the license has an offline grace period configured and this call
      * succeeded). validate()/activate() already verify and persist this automatically —
