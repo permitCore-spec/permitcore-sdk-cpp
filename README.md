@@ -14,7 +14,33 @@ apt-get install libcurl4-openssl-dev libssl-dev
 
 ## Installation
 
-CMake:
+**Via vcpkg** (custom registry — this SDK isn't in the curated vcpkg/Conan Center indexes):
+
+Add to your project's `vcpkg-configuration.json`:
+
+```json
+{
+  "registries": [
+    {
+      "kind": "git",
+      "repository": "https://github.com/permitCore-spec/permitcore-vcpkg-registry",
+      "baseline": "<latest commit SHA of that repo's main branch>",
+      "packages": ["permitcore-sdk"]
+    }
+  ]
+}
+```
+
+```bash
+vcpkg install permitcore-sdk
+```
+
+```cmake
+find_package(permitcore-sdk CONFIG REQUIRED)
+target_link_libraries(your_app PRIVATE permitcore::permitcore)
+```
+
+**Or vendor it directly via CMake** (as before, no registry needed):
 
 ```cmake
 add_subdirectory(SDKs/cpp)
