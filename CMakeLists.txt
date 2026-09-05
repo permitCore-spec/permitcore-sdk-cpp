@@ -63,3 +63,31 @@ install(TARGETS permitcore EXPORT permitcoreTargets
     RUNTIME  DESTINATION bin
 )
 install(DIRECTORY include/ DESTINATION include)
+
+# CMake config package — without this, a consumer's find_package(permitcore-sdk CONFIG)
+# has nothing to find, and vcpkg's own post-build checks reject a library port that
+# doesn't provide one.
+include(CMakePackageConfigHelpers)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/permitcore-sdk-config-version.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+
+install(EXPORT permitcoreTargets
+    FILE permitcore-sdk-targets.cmake
+    NAMESPACE permitcore::
+    DESTINATION lib/cmake/permitcore-sdk
+)
+
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/permitcore-sdk-config.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/permitcore-sdk-config.cmake
+    INSTALL_DESTINATION lib/cmake/permitcore-sdk
+)
+
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/permitcore-sdk-config.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/permitcore-sdk-config-version.cmake
+    DESTINATION lib/cmake/permitcore-sdk
+)
