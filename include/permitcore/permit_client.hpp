@@ -234,6 +234,16 @@ public:
     static GraceCacheResult verify_grace_cache_token(const std::string& token,
                                                       const std::string& public_key_base64);
 
+    // ── Hardware ID ───────────────────────────────────────────────────────
+    //
+    // Generates a stable hardware fingerprint (SHA-256 of machine identifiers) — same
+    // approach as the .NET/Node/Python/PHP SDKs: hostname + OS + a stable per-machine seed
+    // file, hashed together. Not wired into activate()'s device_id fallback (that stays an
+    // explicit caller-supplied field in ActivateOptions here) — this is a standalone utility
+    // for callers (like an Offline Activation flow) that need the same fingerprint without
+    // going through activate().
+    static std::string get_hardware_id();
+
 private:
     std::string base_url_;
     long        timeout_s_;

@@ -17,6 +17,14 @@
 #include <ctime>
 #include <functional>
 #include <memory>
+#include <random>
+#include <iomanip>
+
+#ifdef _WIN32
+    #include <windows.h>
+#else
+    #include <unistd.h>
+#endif
 
 // EVP_PKEY_get1_EC_KEY / ECDSA_do_verify / EC_KEY_free are deprecated (but still
 // functional) in OpenSSL 3.x in favour of the EVP_PKEY-level verify API. We keep the
@@ -599,6 +607,26 @@ std::string sha256_hex(const std::string& data) {
     return out;
 }
 
+static std::string get_or_create_seed() {
+    std::string path = get_temp_dir() + "/.permitcore_seed";
+    std::ifstream in(path);
+    if (in) {
+        std::string seed;
+        std::getline(in, seed);
+        if (!seed.empty()) return seed;
+    }
+    // Not found or empty — generate and persist a new one.
+    std::random_device rd;
+    std::mt19937_64 gen(rd());
+    std::uniform_int_distribution<int> dist(0, 255);
+    std::ostringstream oss;
+    for (int i = 0; i < 16; i++) oss << std::hex << std::setw(2) << std::setfill('0') << dist(gen);
+    std::string seed = oss.str();
+    std::ofstream out(path, std::ios::trunc);
+    if (out) out << seed;
+    return seed;
+}
+
 // Parses an ISO-8601 UTC timestamp ("YYYY-MM-DDTHH:MM:SS[.fff...][Z]") to a UTC
 // time_t. Only the date/time-of-day fields are read; any fractional-seconds/offset
 // suffix is ignored (the server always emits UTC with a 'Z' suffix here). Implemented
@@ -681,6 +709,27 @@ bool verify_ecdsa_p1363(const std::string& payload_str,
 }
 
 } // namespace
+
+std::string PermitClient::get_hardware_id() {
+    char hostname[256] = {0};
+#ifdef _WIN32
+    DWORD size = sizeof(hostname);
+    if (!GetComputerNameA(hostname, &size)) hostname[0] = '\0';
+#else
+    if (gethostname(hostname, sizeof(hostname) - 1) != 0) hostname[0] = '\0';
+#endif
+
+#ifdef _WIN32
+    std::string os_name = "Windows";
+#elif defined(__APPLE__)
+    std::string os_name = "macOS";
+#else
+    std::string os_name = "Linux";
+#endif
+
+    std::string combined = std::string(hostname) + "|" + os_name + "|" + get_or_create_seed();
+    return sha256_hex(combined);
+}
 
 void PermitClient::populate_offline_payload(OfflineTokenResult& r, const std::string& json) {
     r.token_id         = get_json_string(json, "tokenId");
