@@ -345,6 +345,82 @@ static void run_grace_vectors(const JValue& vectors, const std::string& public_k
     }
 }
 
+// ── Product-scoping checks (added 2026-09-17) ──────────────────────────────────────
+//
+// The request-body-building logic used to be inlined directly inside validate()/activate(),
+// which make real libcurl HTTP calls with no injectable mock seam in this SDK. Rather than
+// stand up a local HTTP listener (a heavier, more platform-sensitive addition for a
+// dependency-free SDK than this fix warrants), it was refactored into
+// PermitClient::build_validate_body / build_activate_body — small, pure, side-effect-free
+// functions that validate()/activate() now just call — and PermitClient::parse_validate was
+// widened from private to public (backward compatible: strictly more access, no existing
+// caller can break). Both are exercised directly here with zero network I/O, proving the exact
+// same thing an HTTP-body-capturing test would, without the added complexity/fragility of a
+// real socket server in this test binary.
+
+static void run_product_scoping_checks() {
+    // build_validate_body: expectedProductId omitted when not set.
+    {
+        std::string body = PermitClient::build_validate_body("PERMIT-TEST", "", "");
+        check(body.find("expectedProductId") == std::string::npos,
+              "product_scoping/validate_body_omits", "body must not contain expectedProductId: " + body);
+    }
+    {
+        std::string body = PermitClient::build_validate_body("PERMIT-TEST", "1.0", "");
+        check(body.find("expectedProductId") == std::string::npos,
+              "product_scoping/validate_body_omits_with_version", "body must not contain expectedProductId: " + body);
+    }
+
+    // build_validate_body: expectedProductId included, correctly escaped/shaped, when set.
+    {
+        std::string body = PermitClient::build_validate_body(
+            "PERMIT-TEST", "", "11111111-1111-1111-1111-111111111111");
+        check(body.find("\"expectedProductId\":\"11111111-1111-1111-1111-111111111111\"") != std::string::npos,
+              "product_scoping/validate_body_includes", "body missing expectedProductId field: " + body);
+    }
+
+    // build_activate_body: expectedProductId omitted when not set.
+    {
+        ActivateOptions opts;
+        opts.device_id = "dev-1";
+        std::string body = PermitClient::build_activate_body("PERMIT-TEST", opts, "nonce-abc");
+        check(body.find("expectedProductId") == std::string::npos,
+              "product_scoping/activate_body_omits", "body must not contain expectedProductId: " + body);
+    }
+
+    // build_activate_body: expectedProductId included when set via ActivateOptions.
+    {
+        ActivateOptions opts;
+        opts.device_id           = "dev-1";
+        opts.expected_product_id = "22222222-2222-2222-2222-222222222222";
+        std::string body = PermitClient::build_activate_body("PERMIT-TEST", opts, "nonce-abc");
+        check(body.find("\"expectedProductId\":\"22222222-2222-2222-2222-222222222222\"") != std::string::npos,
+              "product_scoping/activate_body_includes", "body missing expectedProductId field: " + body);
+    }
+
+    // parse_validate: productId is parsed into ValidateResult::product_id.
+    {
+        std::string json = "{\"isValid\":true,\"productId\":\"11111111-1111-1111-1111-111111111111\"}";
+        ValidateResult r = PermitClient::parse_validate(json);
+        check_eq(r.product_id, std::string("11111111-1111-1111-1111-111111111111"),
+                 "product_scoping/parse_product_id", "product_id");
+    }
+
+    // parse_validate: errorCode "WrongProduct" is a plain string field — no special enum
+    // handling needed on this SDK's side, same as any other error_code value.
+    {
+        std::string json =
+            "{\"isValid\":false,\"errorCode\":\"WrongProduct\","
+            "\"productId\":\"33333333-3333-3333-3333-333333333333\","
+            "\"message\":\"This license does not cover the requested product.\"}";
+        ValidateResult r = PermitClient::parse_validate(json);
+        check_eq(r.is_valid, false, "product_scoping/wrong_product_response", "is_valid");
+        check_eq(r.error_code, std::string("WrongProduct"), "product_scoping/wrong_product_response", "error_code");
+        check_eq(r.product_id, std::string("33333333-3333-3333-3333-333333333333"),
+                 "product_scoping/wrong_product_response", "product_id");
+    }
+}
+
 int main() {
     std::string path = PERMITCORE_TEST_VECTORS_JSON;
     std::cout << "Loading test vectors from " << path << "\n";
@@ -366,6 +442,7 @@ int main() {
 
     run_offline_vectors(root["offlineTokenVectors"], public_key_b64);
     run_grace_vectors(root["graceTokenVectors"], public_key_b64);
+    run_product_scoping_checks();
 
     std::cout << (g_total - g_failed) << "/" << g_total << " checks passed"
                << (g_failed ? "" : " (all green)") << "\n";

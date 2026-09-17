@@ -34,6 +34,15 @@ struct ValidateResult {
     std::string error_code;
 
     /**
+     * [Product-scoping] The product this license actually belongs to. Always present when a
+     * license was found, regardless of whether you passed expected_product_id in
+     * ActivateOptions/validate() — empty only when the key itself wasn't found. Compare this
+     * yourself, or pass expected_product_id, to confirm a valid key belongs to the specific
+     * product you expect.
+     */
+    std::string product_id;
+
+    /**
      * ECDSA-signed `pc_grace_v1` offline grace-cache token from the server response
      * (empty unless the license has an offline grace period configured and this call
      * succeeded). validate()/activate() already verify and persist this automatically —
@@ -110,6 +119,12 @@ struct ActivateOptions {
     std::string device_id;    // hardware fingerprint; leave empty for non-node-locked licenses
     std::string device_name;  // human-readable label, e.g. "MacBook-Pro-M3"
     std::string version;      // your software version, e.g. "2.3.1"
+
+    // [Product-scoping] Optional — when set, the server rejects (ValidateResult::error_code ==
+    // "WrongProduct") unless this key belongs to that exact product; leave empty to skip this
+    // check (any active key for the caller's tenant activates successfully regardless of which
+    // product it was issued for).
+    std::string expected_product_id;
 };
 
 // ── Exception ─────────────────────────────────────────────────────────────────
@@ -158,15 +173,49 @@ public:
 
     /**
      * Validate a license key without consuming an activation seat.
+     * @param expected_product_id [Product-scoping] Optional — when set, the server rejects
+     * (result.error_code == "WrongProduct") unless this key belongs to that exact product;
+     * without it, any active key for the caller's tenant validates successfully regardless of
+     * which product it was issued for.
      */
     ValidateResult validate(const std::string& license_key,
-                            const std::string& version = "");
+                            const std::string& version = "",
+                            const std::string& expected_product_id = "");
 
     /**
      * Activate a license key. Consumes one seat (or re-activates existing device).
+     * Pass ActivateOptions::expected_product_id for the same product-scoping check documented
+     * on validate()'s expected_product_id parameter.
      */
     ValidateResult activate(const std::string& license_key,
                             const ActivateOptions& opts = {});
+
+    /**
+     * Builds the JSON request body validate() sends to POST /api/v1/validate. A pure,
+     * side-effect-free function — validate() itself just calls this — exposed so the
+     * request-shape logic (including expected_product_id) can be unit-tested without a real
+     * network call or a mock HTTP server. Not normally needed by SDK consumers directly.
+     */
+    static std::string build_validate_body(const std::string& license_key,
+                                            const std::string& version,
+                                            const std::string& expected_product_id);
+
+    /**
+     * Builds the JSON request body activate() sends to POST /api/v1/activate (same rationale
+     * as build_validate_body). `nonce` is the single-use value fetched from GET /api/v1/nonce.
+     */
+    static std::string build_activate_body(const std::string& license_key,
+                                            const ActivateOptions& opts,
+                                            const std::string& nonce);
+
+    /**
+     * Parses a raw JSON response body from /api/v1/validate or /api/v1/activate into a
+     * ValidateResult. validate()/activate() already call this internally — exposed publicly
+     * (widened from private, backward compatible) so response-parsing (including the
+     * product-scoping error_code/product_id fields) can be unit-tested without a real network
+     * call or mock HTTP server.
+     */
+    static ValidateResult parse_validate(const std::string& json);
 
     /**
      * Report a usage event for metered billing.
@@ -253,7 +302,6 @@ private:
     std::string http_post(const std::string& url, const std::string& body);
 
     static std::string url_encode(const std::string& s);
-    static ValidateResult parse_validate(const std::string& json);
     static MeterResult    parse_meter(const std::string& json);
     static std::string    get_json_string(const std::string& json, const std::string& key);
     static bool           get_json_bool(const std::string& json, const std::string& key);

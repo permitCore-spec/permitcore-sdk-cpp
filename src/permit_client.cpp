@@ -95,16 +95,41 @@ PermitClient::~PermitClient() {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-ValidateResult PermitClient::validate(const std::string& license_key, const std::string& version) {
-    // [S-Log] POST body keeps the plaintext key out of access logs, browser history, and CDN caches.
-    std::string url = base_url_ + "/api/v1/validate";
+std::string PermitClient::build_validate_body(const std::string& license_key,
+                                               const std::string& version,
+                                               const std::string& expected_product_id) {
     std::ostringstream body;
     body << "{\"licenseKey\":\"" << json_escape(license_key) << "\"";
     if (!version.empty()) body << ",\"version\":\"" << json_escape(version) << "\"";
+    if (!expected_product_id.empty())
+        body << ",\"expectedProductId\":\"" << json_escape(expected_product_id) << "\"";
     body << "}";
+    return body.str();
+}
+
+std::string PermitClient::build_activate_body(const std::string& license_key,
+                                               const ActivateOptions& opts,
+                                               const std::string& nonce) {
+    std::ostringstream body;
+    body << "{\"licenseKey\":\"" << json_escape(license_key) << "\"";
+    if (!opts.device_id.empty())   body << ",\"deviceId\":\""   << json_escape(opts.device_id)   << "\"";
+    if (!opts.device_name.empty()) body << ",\"deviceName\":\"" << json_escape(opts.device_name) << "\"";
+    if (!opts.version.empty())     body << ",\"version\":\""    << json_escape(opts.version)     << "\"";
+    if (!opts.expected_product_id.empty())
+        body << ",\"expectedProductId\":\"" << json_escape(opts.expected_product_id) << "\"";
+    body << ",\"nonce\":\"" << json_escape(nonce) << "\"";
+    body << "}";
+    return body.str();
+}
+
+ValidateResult PermitClient::validate(const std::string& license_key, const std::string& version,
+                                       const std::string& expected_product_id) {
+    // [S-Log] POST body keeps the plaintext key out of access logs, browser history, and CDN caches.
+    std::string url = base_url_ + "/api/v1/validate";
+    std::string body = build_validate_body(license_key, version, expected_product_id);
 
     try {
-        ValidateResult r = parse_validate(http_post(url, body.str()));
+        ValidateResult r = parse_validate(http_post(url, body));
         if (r.is_valid) save_to_cache(license_key, r);
         return r;
     } catch (const PermitException&) {
@@ -127,15 +152,9 @@ ValidateResult PermitClient::activate(const std::string& license_key, const Acti
         // by the server on every activate call.
         std::string nonce = get_json_string(http_get(base_url_ + "/api/v1/nonce"), "nonce");
 
-        std::ostringstream body;
-        body << "{\"licenseKey\":\"" << json_escape(license_key) << "\"";
-        if (!opts.device_id.empty())   body << ",\"deviceId\":\""   << json_escape(opts.device_id)   << "\"";
-        if (!opts.device_name.empty()) body << ",\"deviceName\":\"" << json_escape(opts.device_name) << "\"";
-        if (!opts.version.empty())     body << ",\"version\":\""    << json_escape(opts.version)     << "\"";
-        body << ",\"nonce\":\"" << json_escape(nonce) << "\"";
-        body << "}";
+        std::string body = build_activate_body(license_key, opts, nonce);
 
-        ValidateResult r = parse_validate(http_post(url, body.str()));
+        ValidateResult r = parse_validate(http_post(url, body));
         if (r.is_valid) save_to_cache(license_key, r);
         return r;
     } catch (const PermitException&) {
@@ -408,6 +427,7 @@ ValidateResult PermitClient::parse_validate(const std::string& json) {
     r.max_version           = get_json_string(json, "maxVersion");
     r.offline_cache_token   = get_json_string(json, "offlineCacheToken");
     r.error_code            = get_json_string(json, "errorCode");
+    r.product_id            = get_json_string(json, "productId");
     return r;
 }
 

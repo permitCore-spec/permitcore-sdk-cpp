@@ -98,6 +98,32 @@ Call `activate()` **once** per installation. Use `validate()` on every subsequen
 
 ---
 
+## Product scoping
+
+**Added 1.1.0:** validate/activate find a key purely by the key itself — by default, any active key belonging to your tenant validates successfully, regardless of which of your products it was actually issued for. If your app should only accept keys issued for *this* product, either check `result.product_id` yourself, or pass `expected_product_id` and let the server reject a mismatch for you (`result.error_code == "WrongProduct"`). Find your product's ID in the Admin panel under Products (or on a license's own detail page).
+
+```cpp
+// Option 1: pass expected_product_id and let the server reject a mismatch.
+auto result = client.validate(license_key, /* version */ "", "11111111-1111-1111-1111-111111111111");
+if (!result.is_valid && result.error_code == "WrongProduct") {
+    std::cerr << "This key isn't valid for this product.\n";
+}
+
+// Same for activate(), via ActivateOptions:
+permitcore::ActivateOptions opts;
+opts.device_id           = "sha256-of-hardware-fingerprint";
+opts.expected_product_id = "11111111-1111-1111-1111-111111111111";
+auto activated = client.activate(license_key, opts);
+
+// Option 2: check result.product_id yourself instead.
+auto r = client.validate(license_key);
+if (r.is_valid && r.product_id != "11111111-1111-1111-1111-111111111111") {
+    std::cerr << "Valid key, but not for this product.\n";
+}
+```
+
+---
+
 ## Meter (usage events)
 
 ```cpp
@@ -218,6 +244,8 @@ auto online = client.verify_offline_online(token);
 | `message` | `std::string` | Reason when `is_valid = false` |
 | `is_offline` | `bool` | True when result came from local cache |
 | `offline_cache_token` | `std::string` | Signed `pc_grace_v1` token; empty unless an offline grace period is configured. Verified and cached automatically — see [Offline grace period](#offline-grace-period). |
+| `error_code` | `std::string` | Stable, machine-readable failure reason (e.g. `"NotFound"`, `"SeatsExhausted"`, `"WrongProduct"`) — empty on success |
+| `product_id` | `std::string` | The product this license actually belongs to. Always present when a license was found — see [Product scoping](#product-scoping). |
 
 ## Testing
 
@@ -227,6 +255,13 @@ CTO review F-27) that every PermitCore SDK verifies identically — fixed, pre-s
 `pc_offline_v1`/`pc_grace_v1` tokens covering a valid token, an expired one, a bad
 signature, a tampered payload, a wrong prefix, and a malformed token. No test framework
 is vendored; it's a small dependency-free executable that `ctest` runs by exit code.
+
+It also covers [product scoping](#product-scoping): `PermitClient::build_validate_body`/
+`build_activate_body` (the request-body-building logic `validate()`/`activate()` call
+internally) correctly omit/include `expectedProductId`, and `PermitClient::parse_validate`
+correctly parses `productId` and a `"WrongProduct"` `errorCode` out of a response — exercised
+directly with no network I/O, since this SDK's `validate()`/`activate()` make real libcurl
+calls with no injectable mock seam.
 
 ```bash
 cmake -B build
