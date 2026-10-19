@@ -16,6 +16,8 @@ struct ValidateResult {
     std::string expires_at;          // ISO 8601, empty if none
     std::string message;
     std::string vendor_warning;      // non-empty if vendor subscription is lapsing
+    std::string payment_status;
+    bool is_in_grace_period = false;
     std::vector<std::string> features;
     std::map<std::string, std::string> custom_fields;
     bool        is_trial             = false;

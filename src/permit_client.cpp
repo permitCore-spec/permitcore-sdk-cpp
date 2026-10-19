@@ -417,6 +417,8 @@ ValidateResult PermitClient::parse_validate(const std::string& json) {
     r.expires_at            = get_json_string(json, "expiresAt");
     r.message               = get_json_string(json, "message");
     r.vendor_warning        = get_json_string(json, "vendorWarning");
+    r.payment_status        = get_json_string(json, "paymentStatus");
+    r.is_in_grace_period    = get_json_bool(json, "isInGracePeriod");
     r.features              = get_json_string_array(json, "features");
     r.custom_fields         = get_json_string_map(json, "customFields");
     r.is_trial              = get_json_bool(json, "isTrial");

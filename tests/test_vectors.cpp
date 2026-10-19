@@ -422,6 +422,11 @@ static void run_product_scoping_checks() {
 }
 
 int main() {
+    {
+        auto result = permitcore::PermitClient::parse_validate("{\"isValid\":true,\"paymentStatus\":\"past_due\",\"isInGracePeriod\":true}");
+        check_eq(result.payment_status, std::string("past_due"), "payment_state", "payment_status");
+        check_eq(result.is_in_grace_period, true, "payment_state", "is_in_grace_period");
+    }
     std::string path = PERMITCORE_TEST_VECTORS_JSON;
     std::cout << "Loading test vectors from " << path << "\n";
 
