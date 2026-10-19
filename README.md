@@ -16,7 +16,12 @@ apt-get install libcurl4-openssl-dev libssl-dev
 
 **Via vcpkg** (custom registry — this SDK isn't in the curated vcpkg/Conan Center indexes):
 
-Add to your project's `vcpkg-configuration.json`:
+Resolve the current registry commit, then paste its 40-character hash as `baseline` in
+your project's `vcpkg-configuration.json`:
+
+```bash
+git ls-remote https://github.com/permitCore-spec/permitcore-vcpkg-registry HEAD
+```
 
 ```json
 {
@@ -24,7 +29,7 @@ Add to your project's `vcpkg-configuration.json`:
     {
       "kind": "git",
       "repository": "https://github.com/permitCore-spec/permitcore-vcpkg-registry",
-      "baseline": "114fce933895d40a5b380c03b6b0c3256bf0a86d",
+      "baseline": "REPLACE_WITH_REGISTRY_HEAD_COMMIT",
       "packages": ["permitcore-sdk"]
     }
   ]
