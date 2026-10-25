@@ -10,6 +10,8 @@ namespace permitcore {
 // ── Result types ─────────────────────────────────────────────────────────────
 
 struct ValidateResult {
+    // Case-insensitive feature lookup, matching the other SDK result helpers.
+    bool has_feature(const std::string& feature) const;
     bool        is_valid             = false;
     std::string product_name;
     int         remaining_activations = 0;
@@ -54,6 +56,14 @@ struct ValidateResult {
     std::string offline_cache_token;
 };
 
+struct FloatingSession {
+    bool success = false;
+    std::string session_token;
+    std::string expires_at;
+    std::string message;
+    std::string error_code;
+};
+
 struct MeterResult {
     bool        recorded = false;
     std::string message;
@@ -66,6 +76,7 @@ struct MeterResult {
  * (e.g. an expired token still fails, deliberately, without asserting its own payload).
  */
 struct OfflineTokenResult {
+    std::string product_id;
     bool        is_valid   = false;
     std::string message;
     std::string token_id;
@@ -89,6 +100,10 @@ struct OfflineTokenResult {
  * signature, matching PermitCoreClient.cs's GraceCacheResult.Payload nullability).
  */
 struct GraceCachePayload {
+    std::string product_id;
+    std::string license_key_sha256;
+    std::optional<bool> device_activated;
+    std::optional<bool> node_locked;
     int         version                = 1;
     std::string tenant_slug;
     std::string kid;                     // empty if none
@@ -148,14 +163,10 @@ public:
  *   auto result = client.validate("PERMIT-XXXX-XXXX-XXXX-XXXX");
  *   if (result.is_valid) { ... }
  *
- * Offline grace period: when a license's offline grace period is configured, the
- * server includes a signed `pc_grace_v1` token (offline_cache_token) in successful
- * validate/activate results. The SDK fetches the tenant's public key, verifies the
- * token, and only then persists {token, public key} to a local temp file. If a later
- * call cannot reach the server, the cache is re-verified locally (no network call)
- * and the result is returned instead (is_offline is true) until the grace period
- * expires. This ECDSA signing is what prevents a hand-edited cache file from granting
- * bogus "valid" access — see verify_grace_cache_token. Disable via enable_offline_cache.
+ * Offline grace requires tenant public keys configured independently of cache files.
+ * The cache stores only the original signed token and re-verifies it against configured
+ * pins, deadline and license/product/device context on every read. Missing pins disable
+ * cached authorization; online calls still work. Version-1 cache files are ignored.
  */
 class PermitClient {
 public:
@@ -164,7 +175,8 @@ public:
      * @param timeout_s HTTP timeout in seconds (default: 10)
      * @param enable_offline_cache Cache successful results for the offline grace period (default: true)
      */
-    explicit PermitClient(std::string base_url, long timeout_s = 10, bool enable_offline_cache = true);
+    explicit PermitClient(std::string base_url, long timeout_s = 10, bool enable_offline_cache = true,
+        std::vector<std::string> trusted_public_keys = {}, std::string cache_directory = "", std::string device_id = "", int max_retries = 2);
     ~PermitClient();
 
     // Non-copyable, moveable
@@ -224,9 +236,25 @@ public:
      * @param event_name  e.g. "export", "api_call", "report"
      * @param quantity    number of units consumed (default: 1)
      */
+    // Canonical boolean reporting. Optional metadata is a JSON object string; no retries/cache.
+    bool try_meter(const std::string& license_key, const std::string& event_name,
+                   int quantity = 1, const std::string& meta_json = "");
+
+    // Compatibility method retaining its detailed result signature.
     MeterResult meter(const std::string& license_key,
                       const std::string& event_name,
                       int quantity = 1);
+
+    // Floating credentials always travel in POST bodies, never URL paths or queries.
+    // Key-only portal removal; OTP/account requirements are never bypassed.
+    bool deactivate(const std::string& tenant_slug, const std::string& license_key,
+                    const std::string& activation_id);
+
+    FloatingSession checkout(const std::string& license_key, const std::string& device_id = "",
+                             const std::string& device_name = "");
+    FloatingSession heartbeat(const std::string& session_token);
+    bool try_checkin(const std::string& session_token);
+    void checkin(const std::string& session_token); // best effort; use try_checkin for confirmation
 
     // ── Offline activation tokens ────────────────────────────────────────
     //
@@ -248,18 +276,18 @@ public:
     /**
      * Verifies an offline token (see verify_offline_token), additionally confirms it
      * was issued for `device_id` (case-insensitive), and on success persists the
-     * verified payload to local disk so a later validate_offline() call can re-check
+     * original signed token to local disk so a later validate_offline() call can re-check
      * it with zero network calls (e.g. on every app launch).
      */
     OfflineTokenResult activate_offline(const std::string& token,
-                                        const std::string& public_key_base64,
-                                        const std::string& device_id);
+                                        const std::string& device_id = "",
+                                        const std::string& expected_product_id = "");
 
     /**
      * Re-checks a previously activate_offline()-persisted token against the local
      * clock and device id. No network call, no token needed.
      */
-    static OfflineTokenResult validate_offline(const std::string& device_id);
+    OfflineTokenResult validate_offline(const std::string& device_id = "", const std::string& expected_product_id = "");
 
     /**
      * Thin online wrapper around POST /api/v1/offline/verify — lets the server
@@ -289,19 +317,26 @@ public:
     //
     // Generates a stable hardware fingerprint (SHA-256 of machine identifiers) — same
     // approach as the .NET/Node/Python/PHP SDKs: hostname + OS + a stable per-machine seed
-    // file, hashed together. Not wired into activate()'s device_id fallback (that stays an
-    // explicit caller-supplied field in ActivateOptions here) — this is a standalone utility
-    // for callers (like an Offline Activation flow) that need the same fingerprint without
-    // going through activate().
+    // file, hashed together. Used when no per-call or configured device ID is supplied.
+    // Hardware seed generation retains its existing platform-specific location.
     static std::string get_hardware_id();
 
 private:
     std::string base_url_;
     long        timeout_s_;
+    int max_retries_;
     bool        enable_offline_cache_;
+    std::vector<std::string> trusted_public_keys_;
+    std::string cache_directory_;
+    std::string device_id_;
+    std::string effective_device_id(const std::string& requested = "");
+    static std::string proof_hash(const std::string& value);
+    std::optional<GraceCachePayload> trusted_grace_token(const std::string& token, const std::string& key, const std::string& device_id, const std::string& product_id, bool activation);
+    OfflineTokenResult trusted_offline_token(const std::string& token, const std::string& device_id, const std::string& product_id);
 
+    std::string http_request(const std::string& url, const std::string* body, long* status_code);
     std::string http_get(const std::string& url);
-    std::string http_post(const std::string& url, const std::string& body);
+    std::string http_post(const std::string& url, const std::string& body, long* status_code = nullptr);
 
     static std::string url_encode(const std::string& s);
     static MeterResult    parse_meter(const std::string& json);
@@ -311,24 +346,17 @@ private:
     static std::vector<std::string>            get_json_string_array(const std::string& json, const std::string& key);
     static std::map<std::string, std::string>  get_json_string_map(const std::string& json, const std::string& key);
 
-    // Offline grace-period cache — save_to_cache fetches the tenant's public key (network
-    // call) and verifies before persisting; load_from_cache re-verifies from disk only
-    // (no network). See verify_grace_cache_token.
-    void        save_to_cache(const std::string& license_key, const ValidateResult& result);
-    std::optional<ValidateResult> load_from_cache(const std::string& license_key);
-    static std::string cache_path(const std::string& license_key);
+    // Signed grace cache: configured trust only, no cached key or decoded-payload trust.
+    void save_to_cache(const std::string& license_key, const ValidateResult& result, const std::string& device_id, const std::string& product_id, bool activation);
+    std::optional<ValidateResult> load_from_cache(const std::string& license_key, const std::string& device_id, const std::string& product_id, bool activation);
+    std::string cache_path(const std::string& license_key);
 
     // Grace-cache token internals (need access to the private JSON helpers above)
     static GraceCachePayload   populate_grace_payload(const std::string& json);
-    // Reads only `tenantSlug` out of the token's payload WITHOUT verifying the signature —
-    // safe because it's only used to pick which tenant's public-key endpoint to fetch.
-    // verify_grace_cache_token is what actually establishes trust before anything persists.
-    static std::optional<std::string> extract_unverified_tenant_slug(const std::string& token);
 
     // Offline token internals (need access to the private JSON helpers above)
     static void        populate_offline_payload(OfflineTokenResult& r, const std::string& json);
-    static std::string serialize_offline_payload(const OfflineTokenResult& r);
-    static std::string offline_cache_path(const std::string& device_id);
+    std::string offline_cache_path(const std::string& device_id);
 };
 
 } // namespace permitcore

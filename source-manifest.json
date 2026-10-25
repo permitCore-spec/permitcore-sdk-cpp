@@ -1,0 +1,25 @@
+{
+  "sdk": "cpp",
+  "version": "2.1.1",
+  "sourceCommit": "3b695c0f6bcb8421c5dd8f764b959153e9481a25",
+  "sha256": {
+    "CMakeLists.txt": "bca43deb2f49e313b82431933bd8b6310be1c8ec485e1c41ae439c3ddc2dbe1e",
+    "LICENSE": "472c050cdd70ebad87871cb0ed5398dc783cc52d7d9e716faf932e01b8cbab74",
+    "README.md": "2b27f25b1bb4344ede36c075b7b5d006f455a645d0ee8c7ecc1b4a9699a5da78",
+    "THIRD_PARTY_NOTICES.md": "b2672e1b0422d0197ffa1628ca3c1de3bd1fcb4b090eb84fdf23174bd6d9d6b8",
+    "cmake/permitcore-sdk-config.cmake.in": "d88724e1411a491de319acda4f1da4c6d9143c242accda1c6d30030878459f63",
+    "examples/validate_example.cpp": "6977aae26635965f0ae4dead2530f60e286bb8aecd3e90ebab44131dab00c643",
+    "include/permitcore/permit_client.hpp": "6bb6c49db8acbe2c7988a5244b91ebaa8a29feea357b1573f67efa4b4362208e",
+    "src/permit_client.cpp": "e94db6f67e9cd559429fbdf47abedd29e1a498ba1492ce02a478fb91e80817e2",
+    "test-vectors/http-contract.json": "a05cd850ce9ea10f5d0e2b3940c269dda162edff89dd4469d726fbab608c9e1e",
+    "test-vectors/vectors.json": "6bbd8c58d682b6e7482fe6ee70d8fdc4f387a324159543b976084660d8f88447",
+    "tests/cache_trust.cpp": "342080129400c6b9813631208e892128666270550c37e1ff2a1b3f8fff3dc3be",
+    "tests/floating_probe.cpp": "246c2b9cd5fdfa9318c8b9b946e352df53bb82747c964abc3ff4195cce38afa9",
+    "tests/http_authority_probe.cpp": "5a1e795ce86d635b068adaffdb7fc124705e053c13df6a58669783c754263531",
+    "tests/test_floating_contract.py": "282168348f3c1f212c793b8b3de1c7a1c7be4a48ed3e248482367ee4a1fd711a",
+    "tests/test_http_authority.py": "7e1bbb0b86677ae262b15d5cca3642bc25cbe216c4991cd170d6c25d883e5225",
+    "tests/test_transport_contract.py": "73d7be33f4833e84b8c8f2554e385c9995a33044600e952794315cbd5038fc93",
+    "tests/test_vectors.cpp": "e10954760c0d4e766d5db612e66d81c3f978161f296bd28c4ea40338e04c9c8d",
+    "tests/transport_probe.cpp": "9dcb478f096b5fe0335bf0ca17a2f45ddd78201a1c6c32cd3bca0ec436759ad9"
+  }
+}

@@ -1,6 +1,7 @@
 #include "permitcore/permit_client.hpp"
 
 #include <curl/curl.h>
+#include <nlohmann/json.hpp>
 #include <openssl/evp.h>
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
@@ -19,6 +20,10 @@
 #include <memory>
 #include <random>
 #include <iomanip>
+#include <filesystem>
+#include <regex>
+#include <thread>
+#include <chrono>
 
 #ifdef _WIN32
     #include <windows.h>
@@ -43,6 +48,50 @@
 #endif
 
 namespace permitcore {
+static std::string get_temp_dir();
+
+namespace {
+class InvalidResponse : public PermitException { public: InvalidResponse() : PermitException("Invalid server response.") {} };
+class HttpRejection : public PermitException {
+public:
+    long status;
+    std::string body;
+    HttpRejection(long code, std::string data)
+        : PermitException("HTTP " + std::to_string(code) + "."), status(code), body(std::move(data)) {}
+};
+
+ValidateResult invalid_license() {
+    ValidateResult result;
+    result.error_code = "InvalidResponse";
+    result.message = "Invalid server response.";
+    return result;
+}
+
+ValidateResult license_response(const std::string& body) {
+    try {
+        const auto data = nlohmann::json::parse(body);
+        if (!data.is_object() || !data.contains("isValid") || !data["isValid"].is_boolean() ||
+            (data.contains("errorCode") && !data["errorCode"].is_null() && !data["errorCode"].is_string()))
+            throw InvalidResponse();
+        auto result = PermitClient::parse_validate(body);
+        result.is_offline = false;
+        if (!result.is_valid) result.offline_cache_token.clear();
+        return result;
+    } catch (const nlohmann::json::exception&) { throw InvalidResponse(); }
+}
+
+ValidateResult rejected_license(const HttpRejection& error) {
+    ValidateResult result;
+    try { result = PermitClient::parse_validate(error.body); }
+    catch (const std::exception&) { /* A malformed rejection is still a rejection. */ }
+    result.is_valid = false;
+    result.is_offline = false;
+    result.offline_cache_token.clear();
+    if (result.error_code.empty()) result.error_code = "HttpError";
+    if (result.message.empty()) result.message = error.what();
+    return result;
+}
+}
 
 // ── libcurl write callback ────────────────────────────────────────────────────
 
@@ -79,11 +128,121 @@ static std::string json_escape(const std::string& s) {
     return out;
 }
 
+static permitcore::FloatingSession floating_failure() {
+    permitcore::FloatingSession result;
+    result.error_code = "RequestFailed";
+    result.message = "Cannot complete floating request.";
+    return result;
+}
+
+static permitcore::FloatingSession parse_floating(const std::string& body) {
+    const auto data = nlohmann::json::parse(body);
+    if (!data.is_object() || !data.contains("success") || !data["success"].is_boolean())
+        return floating_failure();
+    auto optional_string = [&](const char* field) -> std::string {
+        if (!data.contains(field) || data[field].is_null()) return "";
+        return data[field].get<std::string>();
+    };
+    permitcore::FloatingSession result;
+    result.success = data["success"].get<bool>();
+    result.message = optional_string("message");
+    result.error_code = optional_string("errorCode");
+    if (!result.success) {
+        if (result.error_code.empty()) result.error_code = "FloatingDenied";
+        return result;
+    }
+    result.session_token = optional_string("sessionToken");
+    result.expires_at = optional_string("expiresAt");
+    if (result.session_token.find_first_not_of(" \t\r\n") == std::string::npos ||
+        result.expires_at.find_first_not_of(" \t\r\n") == std::string::npos) return floating_failure();
+    result.error_code.clear();
+    return result;
+}
+
+bool PermitClient::try_meter(const std::string& license_key, const std::string& event_name,
+                             int quantity, const std::string& meta_json) {
+    try {
+        nlohmann::json body{{"licenseKey",license_key},{"eventName",event_name},{"quantity",std::max(1,quantity)}};
+        if (!meta_json.empty()) {
+            auto meta = nlohmann::json::parse(meta_json);
+            if (!meta.is_object()) return false;
+            body["meta"] = std::move(meta);
+        }
+        long status = 0;
+        auto response = http_post(base_url_ + "/api/v1/meter", body.dump(), &status);
+        if (status < 200 || status >= 300) return false;
+        auto data = nlohmann::json::parse(response);
+        return data.is_object() && data.contains("recorded") && data["recorded"].is_boolean() && data["recorded"].get<bool>();
+    } catch (const std::exception&) { return false; }
+}
+
+bool PermitClient::deactivate(const std::string& tenant_slug, const std::string& license_key,
+                              const std::string& activation_id) {
+    std::remove(cache_path(license_key).c_str());
+    try {
+        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+        if (!handle) return false;
+        std::unique_ptr<char, decltype(&curl_free)> escaped(
+            curl_easy_escape(handle.get(), tenant_slug.c_str(), static_cast<int>(tenant_slug.size())), curl_free);
+        if (!escaped) return false;
+        long status = 0;
+        http_post(base_url_ + "/api/v1/portal/" + escaped.get() + "/deactivate",
+            nlohmann::json{{"licenseKey",license_key},{"activationId",activation_id}}.dump(), &status);
+        return status == 204;
+    } catch (const std::exception&) { return false; }
+}
+
+bool ValidateResult::has_feature(const std::string& feature) const {
+    auto lower = [](unsigned char value) { return value >= 'A' && value <= 'Z' ? value + ('a' - 'A') : value; };
+    for (const auto& candidate : features) {
+        if (candidate.size() == feature.size() && std::equal(candidate.begin(), candidate.end(), feature.begin(),
+            [&](unsigned char left, unsigned char right) { return lower(left) == lower(right); })) return true;
+    }
+    return false;
+}
+
+FloatingSession PermitClient::checkout(const std::string& license_key, const std::string& device_id,
+                                             const std::string& device_name) {
+    try {
+        const auto hwid = device_id.empty() ? get_hardware_id() : device_id;
+        std::string body = "{\"licenseKey\":\"" + json_escape(license_key) + "\",\"deviceId\":\"" + json_escape(hwid) + "\"";
+        if (!device_name.empty()) body += ",\"deviceName\":\"" + json_escape(device_name) + "\"";
+        body += "}";
+        long status = 0;
+        auto response = http_post(base_url_ + "/api/v1/float/checkout", body, &status);
+        if (status < 200 || status >= 300) return floating_failure();
+        return parse_floating(response);
+    } catch (const std::exception&) { return floating_failure(); }
+}
+
+FloatingSession PermitClient::heartbeat(const std::string& session_token) {
+    try {
+        long status = 0;
+        auto response = http_post(base_url_ + "/api/v1/float/heartbeat",
+            "{\"sessionToken\":\"" + json_escape(session_token) + "\"}", &status);
+        if (status < 200 || status >= 300) return floating_failure();
+        return parse_floating(response);
+    } catch (const std::exception&) { return floating_failure(); }
+}
+
+bool PermitClient::try_checkin(const std::string& session_token) {
+    try {
+        long status = 0;
+        http_post(base_url_ + "/api/v1/float/checkin", "{\"sessionToken\":\"" + json_escape(session_token) + "\"}", &status);
+        return status == 204;
+    } catch (const std::exception&) { return false; }
+}
+
+void PermitClient::checkin(const std::string& session_token) { (void)try_checkin(session_token); }
+
 // ── Construction ──────────────────────────────────────────────────────────────
 
-PermitClient::PermitClient(std::string base_url, long timeout_s, bool enable_offline_cache)
-    : base_url_(std::move(base_url)), timeout_s_(timeout_s), enable_offline_cache_(enable_offline_cache)
+PermitClient::PermitClient(std::string base_url, long timeout_s, bool enable_offline_cache,
+    std::vector<std::string> trusted_public_keys, std::string cache_directory, std::string device_id, int max_retries)
+    : base_url_(std::move(base_url)), timeout_s_(timeout_s), max_retries_(max_retries), enable_offline_cache_(enable_offline_cache),
+      trusted_public_keys_(std::move(trusted_public_keys)), cache_directory_(cache_directory.empty() ? get_temp_dir() : std::move(cache_directory)), device_id_(std::move(device_id))
 {
+    if (timeout_s <= 0 || max_retries < 0 || max_retries > 5) throw std::invalid_argument("Timeout must be positive; max_retries must be between 0 and 5.");
     // Strip trailing slash
     while (!base_url_.empty() && base_url_.back() == '/') base_url_.pop_back();
     curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -127,17 +286,25 @@ ValidateResult PermitClient::validate(const std::string& license_key, const std:
     // [S-Log] POST body keeps the plaintext key out of access logs, browser history, and CDN caches.
     std::string url = base_url_ + "/api/v1/validate";
     std::string body = build_validate_body(license_key, version, expected_product_id);
+        if (enable_offline_cache_ && !trusted_public_keys_.empty()) {
+            auto data = nlohmann::json::parse(body); data["deviceId"] = effective_device_id(); body = data.dump();
+        }
 
     try {
-        ValidateResult r = parse_validate(http_post(url, body));
-        if (r.is_valid) save_to_cache(license_key, r);
+        ValidateResult r = license_response(http_post(url, body));
+        if (r.is_valid) save_to_cache(license_key, r, effective_device_id(), expected_product_id, false);
         return r;
+    } catch (const InvalidResponse&) {
+        return invalid_license();
+    } catch (const HttpRejection& error) {
+        return rejected_license(error);
     } catch (const PermitException&) {
         // [S-Continuity] Server unreachable — fall back to the last cached successful
         // result, if still within its offline grace period.
-        if (auto cached = load_from_cache(license_key)) return *cached;
+        if (auto cached = load_from_cache(license_key, effective_device_id(), expected_product_id, false)) return *cached;
         ValidateResult r;
         r.is_valid   = false;
+        r.error_code = "RequestFailed";
         r.message    = "Cannot reach license server.";
         r.is_offline = true;
         return r;
@@ -146,24 +313,36 @@ ValidateResult PermitClient::validate(const std::string& license_key, const std:
 
 ValidateResult PermitClient::activate(const std::string& license_key, const ActivateOptions& opts) {
     std::string url = base_url_ + "/api/v1/activate";
+    auto effective_opts = opts; effective_opts.device_id = effective_device_id(opts.device_id);
 
     try {
         // [S-Nonce] Fetch a single-use nonce first (replay-attack protection) — required
         // by the server on every activate call.
-        std::string nonce = get_json_string(http_get(base_url_ + "/api/v1/nonce"), "nonce");
+        std::string nonce;
+        try {
+            auto data = nlohmann::json::parse(http_get(base_url_ + "/api/v1/nonce"));
+            if (!data.is_object() || !data.contains("nonce") || !data["nonce"].is_string()) throw InvalidResponse();
+            nonce = data["nonce"].get<std::string>();
+            if (nonce.find_first_not_of(" \t\r\n") == std::string::npos) throw InvalidResponse();
+        } catch (const nlohmann::json::exception&) { throw InvalidResponse(); }
 
-        std::string body = build_activate_body(license_key, opts, nonce);
+        std::string body = build_activate_body(license_key, effective_opts, nonce);
 
-        ValidateResult r = parse_validate(http_post(url, body));
-        if (r.is_valid) save_to_cache(license_key, r);
+        ValidateResult r = license_response(http_post(url, body));
+        if (r.is_valid) save_to_cache(license_key, r, effective_opts.device_id, opts.expected_product_id, true);
         return r;
+    } catch (const InvalidResponse&) {
+        return invalid_license();
+    } catch (const HttpRejection& error) {
+        return rejected_license(error);
     } catch (const PermitException&) {
         // [S-Continuity] If this device already activated successfully before (e.g. an app
         // that re-runs activate() on every launch, or a reinstall that kept the cache file),
         // fall back to that cached result instead of failing outright.
-        if (auto cached = load_from_cache(license_key)) return *cached;
+        if (auto cached = load_from_cache(license_key, effective_opts.device_id, opts.expected_product_id, true)) return *cached;
         ValidateResult r;
         r.is_valid   = false;
+        r.error_code = "RequestFailed";
         r.message    = "Cannot reach license server.";
         r.is_offline = true;
         return r;
@@ -186,49 +365,50 @@ MeterResult PermitClient::meter(const std::string& license_key,
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
 
 std::string PermitClient::http_get(const std::string& url) {
-    CURL* curl = curl_easy_init();
-    if (!curl) throw PermitException("Failed to initialise libcurl handle");
-
-    std::string response_body;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response_body);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_s_);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-
-    CURLcode res = curl_easy_perform(curl);
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK)
-        throw PermitException(std::string("HTTP GET failed: ") + curl_easy_strerror(res));
-
-    return response_body;
+    return http_request(url, nullptr, nullptr);
 }
 
-std::string PermitClient::http_post(const std::string& url, const std::string& body) {
-    CURL* curl = curl_easy_init();
-    if (!curl) throw PermitException("Failed to initialise libcurl handle");
+std::string PermitClient::http_post(const std::string& url, const std::string& body, long* status_code) {
+    return http_request(url, &body, status_code);
+}
 
-    std::string response_body;
-    struct curl_slist* headers = nullptr;
-    headers = curl_slist_append(headers, "Content-Type: application/json");
-
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_callback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response_body);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_s_);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-
-    CURLcode res = curl_easy_perform(curl);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-
-    if (res != CURLE_OK)
-        throw PermitException(std::string("HTTP POST failed: ") + curl_easy_strerror(res));
-
-    return response_body;
+std::string PermitClient::http_request(const std::string& url, const std::string* body, long* status_code) {
+    const auto path = url.substr(base_url_.size());
+    const bool safe = body ? (path == "/api/v1/validate" || path == "/api/v1/float/heartbeat") :
+        (path == "/api/v1/nonce" || std::regex_match(path, std::regex("/api/v1/[^/]+/public-key")));
+    for (int attempt = 0; ; ++attempt) {
+        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+        if (!curl) throw PermitException("Failed to initialise libcurl handle");
+        std::string response;
+        std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
+            curl_slist_append(nullptr, "Content-Type: application/json"), curl_slist_free_all);
+        curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_callback);
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
+        curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, timeout_s_);
+        curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, timeout_s_);
+        curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 0L);
+        if (body) {
+            curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers.get());
+            curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body->c_str());
+        }
+        const auto result = curl_easy_perform(curl.get());
+        long status = 0;
+        curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status);
+        if (status_code) *status_code = status;
+        if (status >= 300 && status < 500) throw HttpRejection(status, std::move(response));
+        if (result != CURLE_OK && status >= 200 && status < 300) throw InvalidResponse();
+        if (status >= 500 || result != CURLE_OK) {
+            if (safe && attempt < max_retries_) {
+                curl.reset();
+                headers.reset();
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min(2000, 250 * (1 << attempt))));
+                continue;
+            }
+            throw PermitException("Request failed.");
+        }
+        return response;
+    }
 }
 
 // ── Minimal JSON extraction (no dependency on a JSON library) ─────────────────
@@ -477,74 +657,72 @@ static std::string get_temp_dir() {
 #endif
 }
 
-std::string PermitClient::cache_path(const std::string& license_key) {
-    size_t hash = std::hash<std::string>{}(license_key);
-    std::ostringstream oss;
-    oss << get_temp_dir() << "/.permitcore_cache_" << std::hex << hash;
-    return oss.str();
+std::string PermitClient::effective_device_id(const std::string& requested) {
+    auto canonical = [](std::string value) {
+        auto begin = value.find_first_not_of(" \t\r\n");
+        if (begin == std::string::npos) return std::string();
+        value = value.substr(begin, value.find_last_not_of(" \t\r\n") - begin + 1);
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return value;
+    };
+    auto id = canonical(requested);
+    if (id.empty()) id = canonical(device_id_);
+    return id.empty() ? canonical(get_hardware_id()) : id;
 }
 
-// [S-Grace1] Cache the SIGNED token, not the raw response — the server only issues
-// offlineCacheToken when a grace period is configured, so an empty token here already
-// means "nothing to cache," same as the old offline_grace_days check this replaces.
-void PermitClient::save_to_cache(const std::string& license_key, const ValidateResult& result) {
+std::string PermitClient::proof_hash(const std::string& value) {
+    unsigned char bytes[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(value.data()), value.size(), bytes);
+    std::ostringstream out;
+    for (auto byte : bytes) out << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(byte);
+    return out.str();
+}
+std::string PermitClient::cache_path(const std::string& key) {
+    return (std::filesystem::path(cache_directory_) / (".permitcore_cache_v2_"+proof_hash(key))).string();
+}
+std::optional<GraceCachePayload> PermitClient::trusted_grace_token(const std::string& token, const std::string& key,
+    const std::string& device_id, const std::string& product_id, bool activation) {
+    auto equal = [](std::string a, std::string b) {
+        std::transform(a.begin(), a.end(), a.begin(), [](unsigned char c) { return std::tolower(c); });
+        std::transform(b.begin(), b.end(), b.begin(), [](unsigned char c) { return std::tolower(c); }); return a == b;
+    };
+    for (const auto& pin : trusted_public_keys_) {
+        auto result = verify_grace_cache_token(token, pin);
+        if (!result.is_valid || !result.payload) continue;
+        const auto& p = *result.payload;
+        if (!p.is_valid || p.license_key_sha256 != proof_hash(key) || p.product_id.empty() ||
+            (!product_id.empty() && !equal(p.product_id, product_id)) ||
+            (!p.device_id.empty() && (p.device_id.find_first_not_of(" \t\r\n") == std::string::npos || effective_device_id(p.device_id) != device_id)) ||
+            ((activation || p.node_locked != false) && (p.device_activated != true || p.device_id.empty()))) continue;
+        return p;
+    }
+    return std::nullopt;
+}
+void PermitClient::save_to_cache(const std::string& key, const ValidateResult& result, const std::string& device_id,
+    const std::string& product_id, bool activation) {
     if (!enable_offline_cache_ || result.offline_cache_token.empty()) return;
     try {
-        auto tenant_slug = extract_unverified_tenant_slug(result.offline_cache_token);
-        if (!tenant_slug) return;
-
-        std::string pub_key_json = http_get(base_url_ + "/api/v1/" + url_encode(*tenant_slug) + "/public-key");
-        std::string public_key   = get_json_string(pub_key_json, "publicKey");
-        if (public_key.empty()) return;
-
-        // Verify before persisting anything — never cache a token this SDK can't itself
-        // verify later; that would just recreate the old "trust an opaque file" problem
-        // the signing was introduced to fix.
-        GraceCacheResult check = verify_grace_cache_token(result.offline_cache_token, public_key);
-        if (!check.is_valid) return;
-
-        std::ofstream f(cache_path(license_key), std::ios::trunc);
-        if (!f) return;
-        f << "{\"token\":\"" << escape_json(result.offline_cache_token)
-          << "\",\"publicKey\":\"" << escape_json(public_key) << "\"}";
-    } catch (...) {
-        // cache failure must never block normal flow
-    }
+        if (!trusted_grace_token(result.offline_cache_token, key, device_id, product_id, activation)) return;
+        std::filesystem::create_directories(cache_directory_);
+        std::ofstream file(cache_path(key), std::ios::trunc);
+        if (file) file << nlohmann::json{{"token", result.offline_cache_token}}.dump();
+    } catch (...) { /* Cache failure never blocks the online response. */ }
 }
-
-std::optional<ValidateResult> PermitClient::load_from_cache(const std::string& license_key) {
+std::optional<ValidateResult> PermitClient::load_from_cache(const std::string& key, const std::string& device_id,
+    const std::string& product_id, bool activation) {
     if (!enable_offline_cache_) return std::nullopt;
     try {
-        std::ifstream f(cache_path(license_key));
-        if (!f) return std::nullopt;
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        std::string json = ss.str();
-        if (json.empty()) return std::nullopt;
-
-        std::string token      = get_json_string(json, "token");
-        std::string public_key = get_json_string(json, "publicKey");
-        if (token.empty() || public_key.empty()) return std::nullopt;
-
-        // No network call here — verification uses only the public key persisted alongside
-        // the token at save time. This is the entire point: a hand-edited cache file (or one
-        // copied to another machine) fails ECDSA verification instead of silently working.
-        GraceCacheResult check = verify_grace_cache_token(token, public_key);
-        if (!check.is_valid || !check.payload) return std::nullopt;
-
-        const GraceCachePayload& p = *check.payload;
-        ValidateResult r;
-        r.is_valid              = p.is_valid;
-        r.product_name          = p.product_name;
-        r.remaining_activations = p.remaining_activations;
-        r.expires_at            = p.expires_at;
-        r.features              = p.features;
-        r.is_offline            = true;
-        r.message               = "Offline mode — valid until " + p.valid_until + " (cryptographically verified)";
+        std::ifstream file(cache_path(key)); if (!file) return std::nullopt;
+        nlohmann::json entry; file >> entry;
+        auto proof = trusted_grace_token(entry.at("token").get<std::string>(), key, device_id, product_id, activation);
+        if (!proof) return std::nullopt;
+        const auto& p = *proof;
+        ValidateResult r; r.is_valid = true; r.product_id = p.product_id; r.node_locked = p.node_locked == true;
+        r.product_name = p.product_name; r.remaining_activations = p.remaining_activations;
+        r.expires_at = p.expires_at; r.features = p.features; r.is_offline = true;
+        r.message = "Offline mode — valid until "+p.valid_until+" (cryptographically verified)";
         return r;
-    } catch (...) {
-        return std::nullopt;
-    }
+    } catch (...) { return std::nullopt; }
 }
 
 // ── Offline activation tokens ──────────────────────────────────────────────────
@@ -649,34 +827,30 @@ static std::string get_or_create_seed() {
     return seed;
 }
 
-// Parses an ISO-8601 UTC timestamp ("YYYY-MM-DDTHH:MM:SS[.fff...][Z]") to a UTC
-// time_t. Only the date/time-of-day fields are read; any fractional-seconds/offset
-// suffix is ignored (the server always emits UTC with a 'Z' suffix here). Implemented
-// by hand rather than via timegm()/_mkgmtime() so it behaves identically across POSIX
-// and MSVC without relying on either's non-standard UTC conversion helper.
-// Returns (time_t)-1 on a malformed string.
-time_t parse_iso8601_utc(const std::string& s) {
-    int year, month, day, hour, minute, second;
-    if (std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d", &year, &month, &day, &hour, &minute, &second) != 6) {
-        return static_cast<time_t>(-1);
-    }
-    if (month < 1 || month > 12 || day < 1 || day > 31) return static_cast<time_t>(-1);
-
-    static const int cumulative_days[] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
-    auto is_leap = [](int y) { return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0); };
-
+// Strict ISO-8601 deadline parsing, including explicit offsets and calendar validity.
+time_t parse_iso8601_utc(const std::string& value) {
+    static const std::regex format(R"(^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$)");
+    std::smatch match;
+    if (!std::regex_match(value, match, format)) return static_cast<time_t>(-1);
+    int year = std::stoi(match[1]), month = std::stoi(match[2]), day = std::stoi(match[3]);
+    int hour = std::stoi(match[4]), minute = std::stoi(match[5]), second = std::stoi(match[6]);
+    auto leap = [](int y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); };
+    static const int lengths[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (year < 1 || month < 1 || month > 12 || day < 1 || day > lengths[month-1] + (month == 2 && leap(year)) ||
+        hour > 23 || minute > 59 || second > 59) return static_cast<time_t>(-1);
     long long days = 0;
-    if (year >= 1970) {
-        for (int y = 1970; y < year; ++y) days += is_leap(y) ? 366 : 365;
-    } else {
-        for (int y = year; y < 1970; ++y) days -= is_leap(y) ? 366 : 365;
+    if (year >= 1970) for (int y = 1970; y < year; ++y) days += leap(y) ? 366 : 365;
+    else for (int y = year; y < 1970; ++y) days -= leap(y) ? 366 : 365;
+    for (int m = 1; m < month; ++m) days += lengths[m-1] + (m == 2 && leap(year));
+    days += day-1;
+    int offset = 0;
+    std::string zone = match[7];
+    if (zone != "Z") {
+        int h = std::stoi(zone.substr(1,2)), m = std::stoi(zone.substr(4,2));
+        if (h > 23 || m > 59) return static_cast<time_t>(-1);
+        offset = (h*60+m)*60*(zone[0] == '+' ? 1 : -1);
     }
-    days += cumulative_days[month - 1];
-    if (month > 2 && is_leap(year)) days += 1;
-    days += (day - 1);
-
-    long long total_seconds = days * 86400LL + hour * 3600LL + minute * 60LL + second;
-    return static_cast<time_t>(total_seconds);
+    return static_cast<time_t>(days*86400LL+hour*3600LL+minute*60LL+second-offset);
 }
 
 // RAII deleters so every exit path (including early "invalid" returns) frees whatever
@@ -754,6 +928,7 @@ std::string PermitClient::get_hardware_id() {
 }
 
 void PermitClient::populate_offline_payload(OfflineTokenResult& r, const std::string& json) {
+    r.product_id = nlohmann::json::parse(json).value("productId", std::string());
     r.token_id         = get_json_string(json, "tokenId");
     r.tenant_slug       = get_json_string(json, "tenantSlug");
     r.tenant_id         = get_json_string(json, "tenantId");
@@ -767,27 +942,8 @@ void PermitClient::populate_offline_payload(OfflineTokenResult& r, const std::st
     r.expires_at        = get_json_string(json, "expiresAt");
 }
 
-std::string PermitClient::serialize_offline_payload(const OfflineTokenResult& r) {
-    std::ostringstream o;
-    o << "{"
-      << "\"tokenId\":\""        << escape_json(r.token_id)        << "\","
-      << "\"tenantSlug\":\""     << escape_json(r.tenant_slug)     << "\","
-      << "\"tenantId\":\""       << escape_json(r.tenant_id)       << "\","
-      << "\"licenseId\":\""      << escape_json(r.license_id)      << "\","
-      << "\"licenseKeyHash\":\"" << escape_json(r.license_key_hash)<< "\","
-      << "\"deviceId\":\""       << escape_json(r.device_id)       << "\","
-      << "\"deviceName\":\""     << escape_json(r.device_name)     << "\","
-      << "\"productName\":\""    << escape_json(r.product_name)    << "\","
-      << "\"maxActivations\":"   << r.max_activations               << ","
-      << "\"issuedAt\":\""       << escape_json(r.issued_at)       << "\","
-      << "\"expiresAt\":\""      << escape_json(r.expires_at)      << "\""
-      << "}";
-    return o.str();
-}
-
 std::string PermitClient::offline_cache_path(const std::string& device_id) {
-    std::string h = sha256_hex(device_id).substr(0, 16);
-    return get_temp_dir() + "/.permitcore_offline_" + h;
+    return (std::filesystem::path(cache_directory_) / (".permitcore_offline_v2_"+proof_hash(device_id))).string();
 }
 
 OfflineTokenResult PermitClient::verify_offline_token(const std::string& token, const std::string& public_key_base64) {
@@ -817,10 +973,11 @@ OfflineTokenResult PermitClient::verify_offline_token(const std::string& token, 
         std::vector<unsigned char> json_bytes = base64url_decode(parts[1]);
         std::string json(json_bytes.begin(), json_bytes.end());
 
+        if (nlohmann::json::parse(json).at("version").get<int>() != 1) return r;
         populate_offline_payload(r, json);
 
         time_t expires = parse_iso8601_utc(r.expires_at);
-        if (expires == static_cast<time_t>(-1) || expires < std::time(nullptr)) {
+        if (expires == static_cast<time_t>(-1) || expires <= std::time(nullptr)) {
             r.is_valid = false;
             r.message  = "Offline token has expired.";
             return r;
@@ -836,78 +993,36 @@ OfflineTokenResult PermitClient::verify_offline_token(const std::string& token, 
     }
 }
 
-OfflineTokenResult PermitClient::activate_offline(const std::string& token,
-                                                   const std::string& public_key_base64,
-                                                   const std::string& device_id) {
-    OfflineTokenResult result = verify_offline_token(token, public_key_base64);
-    if (!result.is_valid) return result;
-
-    auto lower = [](std::string v) {
-        std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return v;
-    };
-
-    if (result.device_id.empty() || lower(result.device_id) != lower(device_id)) {
-        OfflineTokenResult mismatch;
-        mismatch.message = "Offline token was issued for a different device.";
-        return mismatch;
+OfflineTokenResult PermitClient::trusted_offline_token(const std::string& token, const std::string& id, const std::string& product) {
+    for (const auto& pin : trusted_public_keys_) {
+        auto r = verify_offline_token(token, pin);
+        auto actual_product = r.product_id; auto expected = product;
+        std::transform(actual_product.begin(), actual_product.end(), actual_product.begin(), [](unsigned char c) { return std::tolower(c); });
+        std::transform(expected.begin(), expected.end(), expected.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (r.is_valid && r.device_id.find_first_not_of(" \t\r\n") != std::string::npos && effective_device_id(r.device_id) == id &&
+            (expected.empty() || actual_product == expected)) return r;
     }
-
-    if (enable_offline_cache_) {
+    OfflineTokenResult failed; failed.message = "Offline token trust or context check failed."; return failed;
+}
+OfflineTokenResult PermitClient::activate_offline(const std::string& token, const std::string& device_id, const std::string& product_id) {
+    auto id = effective_device_id(device_id);
+    auto result = trusted_offline_token(token, id, product_id);
+    if (result.is_valid && enable_offline_cache_) {
         try {
-            std::ofstream f(offline_cache_path(device_id), std::ios::trunc);
-            if (f) f << serialize_offline_payload(result);
-        } catch (...) {
-            // cache failure must never block normal flow
-        }
+            std::filesystem::create_directories(cache_directory_);
+            std::ofstream file(offline_cache_path(id), std::ios::trunc);
+            if (file) file << nlohmann::json{{"token", token}}.dump();
+        } catch (...) { /* Disk failure does not invalidate the verified token. */ }
     }
-
     return result;
 }
-
-OfflineTokenResult PermitClient::validate_offline(const std::string& device_id) {
-    OfflineTokenResult r;
-    try {
-        std::ifstream f(offline_cache_path(device_id));
-        if (!f) {
-            r.message = "No offline activation found for this device.";
-            return r;
-        }
-        std::ostringstream ss;
-        ss << f.rdbuf();
-        std::string json = ss.str();
-        if (json.empty()) {
-            r.message = "No offline activation found for this device.";
-            return r;
-        }
-
-        populate_offline_payload(r, json);
-
-        auto lower = [](std::string v) {
-            std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            return v;
-        };
-        if (r.device_id.empty() || lower(r.device_id) != lower(device_id)) {
-            OfflineTokenResult mismatch;
-            mismatch.message = "No offline activation found for this device.";
-            return mismatch;
-        }
-
-        time_t expires = parse_iso8601_utc(r.expires_at);
-        if (expires == static_cast<time_t>(-1) || expires < std::time(nullptr)) {
-            r.is_valid = false;
-            r.message  = "Offline activation has expired.";
-            return r;
-        }
-
-        r.is_valid = true;
-        r.message  = "Valid (offline).";
-        return r;
-    } catch (...) {
-        OfflineTokenResult err;
-        err.message = "Corrupt local offline activation.";
-        return err;
-    }
+OfflineTokenResult PermitClient::validate_offline(const std::string& device_id, const std::string& product_id) {
+    if (enable_offline_cache_) try {
+        auto id = effective_device_id(device_id);
+        std::ifstream file(offline_cache_path(id)); nlohmann::json entry; file >> entry;
+        return trusted_offline_token(entry.at("token").get<std::string>(), id, product_id);
+    } catch (...) { }
+    OfflineTokenResult failed; failed.message = "No trusted offline activation found."; return failed;
 }
 
 OfflineTokenResult PermitClient::verify_offline_online(const std::string& token) {
@@ -938,12 +1053,18 @@ OfflineTokenResult PermitClient::verify_offline_online(const std::string& token)
 
 GraceCachePayload PermitClient::populate_grace_payload(const std::string& json) {
     GraceCachePayload p;
+    const auto data = nlohmann::json::parse(json);
+    if (!data.is_object()) throw PermitException("Malformed grace payload.");
+    p.product_id = data.value("productId", std::string());
+    p.license_key_sha256 = data.value("licenseKeySha256", std::string());
+    if (data.contains("deviceActivated") && !data["deviceActivated"].is_null()) p.device_activated = data["deviceActivated"].get<bool>();
+    if (data.contains("nodeLocked") && !data["nodeLocked"].is_null()) p.node_locked = data["nodeLocked"].get<bool>();
     p.version               = get_json_int(json, "version");
     p.tenant_slug           = get_json_string(json, "tenantSlug");
     p.kid                   = get_json_string(json, "kid");
     p.license_key_hash      = get_json_string(json, "licenseKeyHash");
     p.device_id             = get_json_string(json, "deviceId");
-    p.is_valid              = get_json_bool(json, "isValid");
+    p.is_valid              = data.at("isValid").get<bool>();
     p.product_name          = get_json_string(json, "productName");
     p.features              = get_json_string_array(json, "features");
     p.remaining_activations = get_json_int(json, "remainingActivations");
@@ -983,7 +1104,7 @@ GraceCacheResult PermitClient::verify_grace_cache_token(const std::string& token
         GraceCachePayload payload = populate_grace_payload(json);
 
         time_t valid_until = parse_iso8601_utc(payload.valid_until);
-        if (valid_until == static_cast<time_t>(-1) || valid_until < std::time(nullptr)) {
+        if (payload.version != 1 || valid_until == static_cast<time_t>(-1) || valid_until <= std::time(nullptr)) {
             r.is_valid = false;
             r.message  = "Grace period expired.";
             r.payload  = payload;
@@ -998,24 +1119,6 @@ GraceCacheResult PermitClient::verify_grace_cache_token(const std::string& token
         GraceCacheResult err;
         err.message = "Invalid or corrupt token.";
         return err;
-    }
-}
-
-// Reads only the `tenantSlug` field out of the token's payload, WITHOUT verifying the
-// signature — safe to do because it's only used to pick which tenant's public-key
-// endpoint to fetch. The subsequent verify_grace_cache_token call is what actually
-// establishes trust before anything gets persisted to disk.
-std::optional<std::string> PermitClient::extract_unverified_tenant_slug(const std::string& token) {
-    std::vector<std::string> parts = split_token(token, '.');
-    if (parts.size() != 3 || parts[0] != kGraceCacheTokenPrefix) return std::nullopt;
-    try {
-        std::vector<unsigned char> json_bytes = base64url_decode(parts[1]);
-        std::string json(json_bytes.begin(), json_bytes.end());
-        std::string slug = get_json_string(json, "tenantSlug");
-        if (slug.empty()) return std::nullopt;
-        return slug;
-    } catch (...) {
-        return std::nullopt;
     }
 }
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(permitcore-sdk VERSION 1.2.1 LANGUAGES CXX)
+project(permitcore-sdk VERSION 2.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -26,6 +26,10 @@ target_link_libraries(permitcore PUBLIC CURL::libcurl)
 find_package(OpenSSL REQUIRED)
 target_link_libraries(permitcore PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 
+# Header-only JSON parsing is private to the implementation; no new JSON API types.
+find_package(nlohmann_json 3.11.3 CONFIG REQUIRED)
+target_link_libraries(permitcore PRIVATE nlohmann_json::nlohmann_json)
+
 # ── Example ───────────────────────────────────────────────────────────────────
 
 add_executable(example_validate examples/validate_example.cpp)
@@ -47,13 +51,44 @@ target_link_libraries(permitcore_test_vectors PRIVATE permitcore)
 # Absolute path baked in at configure time rather than relying on the test binary's
 # CWD at run time (which differs between a plain invocation, `ctest`, and an IDE's
 # "run" button, and differs again across single- vs multi-config generators).
+set(PERMITCORE_TEST_VECTORS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/test-vectors")
+if(NOT EXISTS "${PERMITCORE_TEST_VECTORS_DIR}/vectors.json")
+    set(PERMITCORE_TEST_VECTORS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../test-vectors")
+endif()
 get_filename_component(PERMITCORE_TEST_VECTORS_JSON
-    "${CMAKE_CURRENT_SOURCE_DIR}/../test-vectors/vectors.json" ABSOLUTE)
+    "${PERMITCORE_TEST_VECTORS_DIR}/vectors.json" ABSOLUTE)
 target_compile_definitions(permitcore_test_vectors PRIVATE
     PERMITCORE_TEST_VECTORS_JSON="${PERMITCORE_TEST_VECTORS_JSON}"
 )
 
 add_test(NAME permitcore_test_vectors COMMAND permitcore_test_vectors)
+
+# Explicit full-QA option: Python only drives the real loopback HTTP fixture, never the library.
+option(PERMITCORE_BUILD_HTTP_TESTS "Build shared HTTP contract tests (requires Python 3)" OFF)
+if(PERMITCORE_BUILD_HTTP_TESTS)
+    add_executable(permitcore_cache_trust tests/cache_trust.cpp)
+    target_link_libraries(permitcore_cache_trust PRIVATE permitcore nlohmann_json::nlohmann_json)
+    add_test(NAME permitcore_cache_trust COMMAND permitcore_cache_trust)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_executable(permitcore_http_authority_probe tests/http_authority_probe.cpp)
+    target_link_libraries(permitcore_http_authority_probe PRIVATE permitcore)
+    add_executable(permitcore_floating_probe tests/floating_probe.cpp)
+    target_link_libraries(permitcore_floating_probe PRIVATE permitcore)
+    add_executable(permitcore_transport_probe tests/transport_probe.cpp)
+    target_link_libraries(permitcore_transport_probe PRIVATE permitcore)
+    add_test(NAME permitcore_transport_contract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_transport_contract.py
+            --probe $<TARGET_FILE:permitcore_transport_probe>
+            --contract ${PERMITCORE_TEST_VECTORS_DIR}/http-contract.json)
+    add_test(NAME permitcore_floating_contract
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_floating_contract.py
+            --probe $<TARGET_FILE:permitcore_floating_probe>
+            --contract ${PERMITCORE_TEST_VECTORS_DIR}/http-contract.json)
+    add_test(NAME permitcore_http_authority
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_http_authority.py
+            --probe $<TARGET_FILE:permitcore_http_authority_probe>
+            --contract ${PERMITCORE_TEST_VECTORS_DIR}/http-contract.json)
+endif()
 
 # ── Install ───────────────────────────────────────────────────────────────────
 
