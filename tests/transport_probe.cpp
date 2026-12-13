@@ -16,6 +16,20 @@ int main(int argc, char** argv) {
     if (argc != 5) return 2;
     permitcore::PermitClient client(argv[1], std::stol(argv[4]), false, {}, "", "qa-device", std::stoi(argv[3]));
     const std::string operation = argv[2];
+    if (operation == "creditBalance" || operation == "creditConsume" || operation=="creditGrant" || operation=="creditReverse") {
+        const auto result=operation=="creditBalance" ? client.get_credit_balance("QA-CREDIT-KEY") :
+            operation=="creditGrant" ? client.grant_credits("QA-CREDIT-KEY",5,"qa-credit-request-0001","permit_credits_test_QA_SERVER_ONLY","qa_render") : operation=="creditReverse" ? client.reverse_credit_grant("QA-CREDIT-KEY","qa-credit-request-0001","permit_credits_test_QA_SERVER_ONLY") : client.consume_credits("QA-CREDIT-KEY",5,"qa-credit-request-0001","permit_credits_test_QA_SERVER_ONLY","qa_render");
+        std::cout << "{\"allowed\":" << (result.allowed?"true":"false") << ",\"remaining\":" << result.remaining
+            << ",\"allowanceRemaining\":" << result.allowance_remaining << ",\"topUpRemaining\":" << result.top_up_remaining
+            << ",\"replayed\":" << (result.replayed?"true":"false") << ",\"periodEndsAt\":";
+        if(result.period_ends_at)std::cout<<std::quoted(*result.period_ends_at);else std::cout<<"null";
+        std::cout << ",\"errorCode\":" << std::quoted(result.error_code) << "}";
+        return 0;
+    }
+    if(operation=="creditReference"){
+        auto result=client.create_top_up_reference("QA-CREDIT-KEY","permit_credits_test_QA_SERVER_ONLY");
+        std::cout<<"{\"allowed\":"<<(result.reference.empty()?"false":"true")<<",\"reference\":"<<std::quoted(result.reference)<<",\"expiresAt\":"<<std::quoted(result.expires_at)<<",\"errorCode\":"<<std::quoted(result.error_code)<<"}";return 0;
+    }
     if (operation == "validate" || operation == "activate") {
         const auto result = operation == "validate" ? client.validate("QA-TRANSPORT-KEY") : client.activate("QA-TRANSPORT-KEY");
         std::cout << "{\"success\":" << (result.is_valid ? "true" : "false") << ",\"isOffline\":" << (result.is_offline ? "true" : "false") << ",\"errorCode\":" << std::quoted(result.error_code) << "}";

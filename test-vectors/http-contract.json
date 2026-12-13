@@ -20,7 +20,9 @@
     "activate",
     "meter",
     "deactivate",
-    "checkin"
+    "checkin",
+    "creditBalance",
+    "creditConsume"
   ],
   "httpAuthority": [
     {
@@ -78,6 +80,12 @@
       "body": "{\"isValid\":true}",
       "errorCode": "HttpError",
       "truncatedBody": true
+    },
+    {
+      "status": 403,
+      "body": "{\"isValid\":false,\"errorCode\":\"ActiveDeviceLimitReached\",\"message\":\"Active device limit reached.\"}",
+      "errorCode": "ActiveDeviceLimitReached",
+      "expectedValid": false
     }
   ],
   "httpLicenseResponses": [
@@ -91,6 +99,12 @@
       "status": 200,
       "body": "{\"isValid\":false,\"errorCode\":\"NotFound\",\"message\":\"License not found\"}",
       "errorCode": "NotFound",
+      "expectedValid": false
+    },
+    {
+      "status": 200,
+      "body": "{\"isValid\":false,\"errorCode\":\"ActiveDeviceLimitReached\",\"message\":\"Active device limit reached.\"}",
+      "errorCode": "ActiveDeviceLimitReached",
       "expectedValid": false
     }
   ],
@@ -165,7 +179,7 @@
       "meta": {
         "format": "pdf",
         "nested": {
-          "unicode": "život"
+          "unicode": "\u00c5\u00beivot"
         },
         "preview": false
       }
@@ -955,6 +969,12 @@
         "source": "hwid.go",
         "owner": "package"
       }
+    ],
+    "godot": [
+      {
+        "source": "addons/permitcore/permitcore_client.gd",
+        "owner": "PermitCoreClient"
+      }
     ]
   },
   "publicOperations": {
@@ -982,6 +1002,9 @@
       },
       "go": {
         "member": "Validate"
+      },
+      "godot": {
+        "member": "validate"
       }
     },
     "activate": {
@@ -1008,6 +1031,9 @@
       },
       "go": {
         "member": "Activate"
+      },
+      "godot": {
+        "member": "activate"
       }
     },
     "deactivate": {
@@ -1034,6 +1060,9 @@
       },
       "go": {
         "member": "Deactivate"
+      },
+      "godot": {
+        "member": "deactivate"
       }
     },
     "meter": {
@@ -1060,6 +1089,9 @@
       },
       "go": {
         "member": "Meter"
+      },
+      "godot": {
+        "member": "meter"
       }
     },
     "checkout": {
@@ -1086,6 +1118,9 @@
       },
       "go": {
         "member": "Checkout"
+      },
+      "godot": {
+        "member": "checkout"
       }
     },
     "heartbeat": {
@@ -1112,6 +1147,9 @@
       },
       "go": {
         "member": "Heartbeat"
+      },
+      "godot": {
+        "member": "heartbeat"
       }
     },
     "checkin": {
@@ -1138,6 +1176,9 @@
       },
       "go": {
         "member": "Checkin"
+      },
+      "godot": {
+        "member": "checkin"
       }
     },
     "confirmedCheckin": {
@@ -1164,6 +1205,9 @@
       },
       "go": {
         "member": "TryCheckin"
+      },
+      "godot": {
+        "member": "try_checkin"
       }
     },
     "hardwareId": {
@@ -1190,6 +1234,9 @@
       },
       "go": {
         "member": "GetHardwareID"
+      },
+      "godot": {
+        "member": "get_hardware_id"
       }
     },
     "verifyOfflineToken": {
@@ -1216,6 +1263,9 @@
       },
       "go": {
         "member": "VerifyOfflineToken"
+      },
+      "godot": {
+        "member": "verify_offline_token"
       }
     },
     "activateOffline": {
@@ -1242,6 +1292,9 @@
       },
       "go": {
         "member": "ActivateOffline"
+      },
+      "godot": {
+        "member": "activate_offline"
       }
     },
     "validateOffline": {
@@ -1268,6 +1321,9 @@
       },
       "go": {
         "member": "ValidateOffline"
+      },
+      "godot": {
+        "member": "validate_offline"
       }
     },
     "verifyOfflineOnline": {
@@ -1294,6 +1350,9 @@
       },
       "go": {
         "member": "VerifyOfflineOnline"
+      },
+      "godot": {
+        "member": "verify_offline_online"
       }
     },
     "verifyGraceCacheToken": {
@@ -1320,6 +1379,9 @@
       },
       "go": {
         "member": "VerifyGraceCacheToken"
+      },
+      "godot": {
+        "member": "verify_grace_cache_token"
       }
     },
     "hasFeature": {
@@ -1360,6 +1422,11 @@
       },
       "node": {
         "member": "hasFeature"
+      },
+      "godot": {
+        "owner": "LicenseResult",
+        "member": "has_feature",
+        "source": "addons/permitcore/permitcore_types.gd"
       }
     }
   },
@@ -1382,7 +1449,8 @@
     "php": {},
     "go": {
       "New": "Package constructor; configures the client rather than performing a licensing operation."
-    }
+    },
+    "godot": {}
   },
   "featureCases": [
     {
@@ -1741,5 +1809,570 @@
       "expectedErrorCode": "",
       "expectedOffline": false
     }
-  ]
+  ],
+  "credits": {
+    "status": "unreleased Phase 1; no package publication",
+    "balance": {
+      "method": "GET",
+      "path": "/api/v1/credits/balance",
+      "query": {
+        "licenseKey": "QA-CREDIT-KEY"
+      },
+      "apiKeyHeader": false
+    },
+    "consume": {
+      "method": "POST",
+      "path": "/api/v1/credits/consume",
+      "request": {
+        "licenseKey": "QA-CREDIT-KEY",
+        "amount": 5,
+        "idempotencyKey": "qa-credit-request-0001",
+        "reason": "qa_render"
+      },
+      "headers": {
+        "X-Api-Key": "permit_credits_test_QA_SERVER_ONLY"
+      }
+    },
+    "insufficientHttpStatus": 200,
+    "offlineConsumption": false,
+    "cases": [
+      {
+        "name": "balance",
+        "operation": "creditBalance",
+        "status": 200,
+        "body": "{\"allowed\":true,\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"periodEndsAt\":\"2026-12-01T00:00:00Z\",\"replayed\":false,\"errorCode\":null}",
+        "expected": {
+          "allowed": true,
+          "remaining": 15,
+          "allowanceRemaining": 10,
+          "topUpRemaining": 5,
+          "periodEndsAt": "2026-12-01T00:00:00Z",
+          "replayed": false,
+          "errorCode": null
+        },
+        "expectedAllowed": true,
+        "expectedErrorCode": null,
+        "expectedAmounts": {
+          "remaining": "15",
+          "allowanceRemaining": "10",
+          "topUpRemaining": "5"
+        }
+      },
+      {
+        "name": "consume",
+        "operation": "creditConsume",
+        "status": 200,
+        "body": "{\"allowed\":true,\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"periodEndsAt\":\"2026-12-01T00:00:00Z\",\"replayed\":false,\"errorCode\":null}",
+        "expected": {
+          "allowed": true,
+          "remaining": 15,
+          "allowanceRemaining": 10,
+          "topUpRemaining": 5,
+          "periodEndsAt": "2026-12-01T00:00:00Z",
+          "replayed": false,
+          "errorCode": null
+        },
+        "expectedAllowed": true,
+        "expectedErrorCode": null,
+        "expectedAmounts": {
+          "remaining": "15",
+          "allowanceRemaining": "10",
+          "topUpRemaining": "5"
+        }
+      },
+      {
+        "name": "insufficient",
+        "operation": "creditConsume",
+        "status": 200,
+        "body": "{\"allowed\":false,\"remaining\":2,\"allowanceRemaining\":1,\"topUpRemaining\":1,\"periodEndsAt\":\"2026-12-01T00:00:00Z\",\"replayed\":false,\"errorCode\":\"insufficient_credits\"}",
+        "expected": {
+          "allowed": false,
+          "remaining": 2,
+          "allowanceRemaining": 1,
+          "topUpRemaining": 1,
+          "periodEndsAt": "2026-12-01T00:00:00Z",
+          "replayed": false,
+          "errorCode": "insufficient_credits"
+        },
+        "expectedAllowed": false,
+        "expectedErrorCode": "insufficient_credits",
+        "expectedAmounts": {
+          "remaining": "2",
+          "allowanceRemaining": "1",
+          "topUpRemaining": "1"
+        }
+      },
+      {
+        "name": "replay",
+        "operation": "creditConsume",
+        "status": 200,
+        "body": "{\"allowed\":true,\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"periodEndsAt\":\"2026-12-01T00:00:00Z\",\"replayed\":true,\"errorCode\":null}",
+        "expected": {
+          "allowed": true,
+          "remaining": 15,
+          "allowanceRemaining": 10,
+          "topUpRemaining": 5,
+          "periodEndsAt": "2026-12-01T00:00:00Z",
+          "replayed": true,
+          "errorCode": null
+        },
+        "expectedAllowed": true,
+        "expectedErrorCode": null,
+        "expectedAmounts": {
+          "remaining": "15",
+          "allowanceRemaining": "10",
+          "topUpRemaining": "5"
+        }
+      },
+      {
+        "name": "period_ended",
+        "operation": "creditConsume",
+        "status": 200,
+        "body": "{\"allowed\":false,\"remaining\":0,\"allowanceRemaining\":0,\"topUpRemaining\":0,\"periodEndsAt\":\"2026-12-01T00:00:00Z\",\"replayed\":false,\"errorCode\":\"period_ended\"}",
+        "expected": {
+          "allowed": false,
+          "remaining": 0,
+          "allowanceRemaining": 0,
+          "topUpRemaining": 0,
+          "periodEndsAt": "2026-12-01T00:00:00Z",
+          "replayed": false,
+          "errorCode": "period_ended"
+        },
+        "expectedAllowed": false,
+        "expectedErrorCode": "period_ended",
+        "expectedAmounts": {
+          "remaining": "0",
+          "allowanceRemaining": "0",
+          "topUpRemaining": "0"
+        }
+      },
+      {
+        "name": "conflict",
+        "operation": "creditConsume",
+        "status": 409,
+        "body": "{\"errorCode\":\"idempotency_conflict\"}",
+        "expected": null,
+        "expectedAllowed": false,
+        "expectedErrorCode": "idempotency_conflict"
+      },
+      {
+        "name": "forbidden",
+        "operation": "creditConsume",
+        "status": 403,
+        "body": "{\"errorCode\":\"feature_unavailable\"}",
+        "expected": null,
+        "expectedAllowed": false,
+        "expectedErrorCode": "feature_unavailable"
+      },
+      {
+        "name": "false_authority",
+        "operation": "creditConsume",
+        "status": 403,
+        "body": "{\"allowed\":true,\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"periodEndsAt\":\"2026-12-01T00:00:00Z\",\"replayed\":false,\"errorCode\":null}",
+        "expected": null,
+        "expectedAllowed": false,
+        "expectedErrorCode": "http_error"
+      },
+      {
+        "name": "missing_fields",
+        "operation": "creditConsume",
+        "status": 200,
+        "body": "{\"allowed\":true}",
+        "expected": null,
+        "expectedAllowed": false,
+        "expectedErrorCode": "invalid_response"
+      },
+      {
+        "name": "invalid_allowed",
+        "operation": "creditConsume",
+        "status": 200,
+        "body": "{\"allowed\":\"true\",\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"periodEndsAt\":\"2026-12-01T00:00:00Z\",\"replayed\":false,\"errorCode\":null}",
+        "expected": null,
+        "expectedAllowed": false,
+        "expectedErrorCode": "invalid_response"
+      },
+      {
+        "name": "server_failure",
+        "operation": "creditConsume",
+        "status": 503,
+        "body": "{\"allowed\":true}",
+        "expected": null,
+        "expectedAllowed": false,
+        "expectedErrorCode": "request_failed"
+      },
+      {
+        "name": "bad_json",
+        "operation": "creditBalance",
+        "status": 200,
+        "body": "{malformed",
+        "expected": null,
+        "expectedAllowed": false,
+        "expectedErrorCode": "request_failed"
+      },
+      {
+        "name": "balance_int64",
+        "operation": "creditBalance",
+        "status": 200,
+        "body": "{\"periodEndsAt\":null,\"replayed\":false,\"errorCode\":null,\"allowed\":true,\"remaining\":9223372036854775807,\"allowanceRemaining\":9223372036854775800,\"topUpRemaining\":7}",
+        "expected": {
+          "periodEndsAt": null,
+          "replayed": false,
+          "errorCode": null,
+          "allowed": true,
+          "remaining": 9223372036854775807,
+          "allowanceRemaining": 9223372036854775800,
+          "topUpRemaining": 7
+        },
+        "expectedAllowed": true,
+        "expectedErrorCode": null,
+        "expectedAmounts": {
+          "remaining": "9223372036854775807",
+          "allowanceRemaining": "9223372036854775800",
+          "topUpRemaining": "7"
+        }
+      },
+      {
+        "name": "negative_int64",
+        "operation": "creditBalance",
+        "status": 200,
+        "body": "{\"periodEndsAt\":null,\"replayed\":false,\"errorCode\":null,\"allowed\":true,\"remaining\":-9223372036854775808,\"allowanceRemaining\":-9223372036854775808,\"topUpRemaining\":0}",
+        "expected": {
+          "periodEndsAt": null,
+          "replayed": false,
+          "errorCode": null,
+          "allowed": true,
+          "remaining": -9223372036854775808,
+          "allowanceRemaining": -9223372036854775808,
+          "topUpRemaining": 0
+        },
+        "expectedAllowed": true,
+        "expectedErrorCode": null,
+        "expectedAmounts": {
+          "remaining": "-9223372036854775808",
+          "allowanceRemaining": "-9223372036854775808",
+          "topUpRemaining": "0"
+        }
+      },
+      {
+        "name": "truncated_network_body",
+        "operation": "creditConsume",
+        "status": 200,
+        "body": "{\"allowed\":true,\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"periodEndsAt\":\"2026-12-01T00:00:00Z\",\"replayed\":false,\"errorCode\":null}",
+        "truncatedBody": true,
+        "expected": null,
+        "expectedAllowed": false,
+        "expectedErrorCode": "request_failed"
+      },
+      {
+        "name": "creditGrant_success",
+        "operation": "creditGrant",
+        "path": "/api/v1/credits/grant",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "amount": 5,
+          "idempotencyKey": "qa-credit-request-0001",
+          "reason": "qa_render"
+        },
+        "status": 200,
+        "body": "{\"allowed\":true,\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"replayed\":false,\"periodEndsAt\":null,\"errorCode\":null}",
+        "expectedAllowed": true,
+        "expectedErrorCode": null
+      },
+      {
+        "name": "creditGrant_conflict",
+        "operation": "creditGrant",
+        "path": "/api/v1/credits/grant",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "amount": 5,
+          "idempotencyKey": "qa-credit-request-0001",
+          "reason": "qa_render"
+        },
+        "status": 409,
+        "body": "{\"errorCode\":\"idempotency_conflict\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "idempotency_conflict"
+      },
+      {
+        "name": "creditGrant_not_found",
+        "operation": "creditGrant",
+        "path": "/api/v1/credits/grant",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "amount": 5,
+          "idempotencyKey": "qa-credit-request-0001",
+          "reason": "qa_render"
+        },
+        "status": 404,
+        "body": "{\"errorCode\":\"invalid_license\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "invalid_license"
+      },
+      {
+        "name": "creditGrant_disabled",
+        "operation": "creditGrant",
+        "path": "/api/v1/credits/grant",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "amount": 5,
+          "idempotencyKey": "qa-credit-request-0001",
+          "reason": "qa_render"
+        },
+        "status": 409,
+        "body": "{\"errorCode\":\"topups_disabled\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "topups_disabled"
+      },
+      {
+        "name": "creditGrant_replay",
+        "operation": "creditGrant",
+        "path": "/api/v1/credits/grant",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "amount": 5,
+          "idempotencyKey": "qa-credit-request-0001",
+          "reason": "qa_render"
+        },
+        "status": 200,
+        "body": "{\"allowed\":true,\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"replayed\":true,\"periodEndsAt\":null,\"errorCode\":null}",
+        "expectedAllowed": true,
+        "expectedErrorCode": null,
+        "expected": {
+          "allowed": true,
+          "remaining": 15,
+          "allowanceRemaining": 10,
+          "topUpRemaining": 5,
+          "replayed": true,
+          "periodEndsAt": null,
+          "errorCode": null
+        },
+        "expectedAmounts": {
+          "remaining": "15",
+          "allowanceRemaining": "10",
+          "topUpRemaining": "5"
+        }
+      },
+      {
+        "name": "creditReverse_success",
+        "operation": "creditReverse",
+        "path": "/api/v1/credits/grant/reverse",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "idempotencyKey": "qa-credit-request-0001"
+        },
+        "status": 200,
+        "body": "{\"allowed\":true,\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"replayed\":false,\"periodEndsAt\":null,\"errorCode\":null}",
+        "expectedAllowed": true,
+        "expectedErrorCode": null
+      },
+      {
+        "name": "creditReverse_conflict",
+        "operation": "creditReverse",
+        "path": "/api/v1/credits/grant/reverse",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "idempotencyKey": "qa-credit-request-0001"
+        },
+        "status": 409,
+        "body": "{\"errorCode\":\"idempotency_conflict\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "idempotency_conflict"
+      },
+      {
+        "name": "creditReverse_not_found",
+        "operation": "creditReverse",
+        "path": "/api/v1/credits/grant/reverse",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "idempotencyKey": "qa-credit-request-0001"
+        },
+        "status": 404,
+        "body": "{\"errorCode\":\"invalid_license\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "invalid_license"
+      },
+      {
+        "name": "creditReverse_disabled",
+        "operation": "creditReverse",
+        "path": "/api/v1/credits/grant/reverse",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "idempotencyKey": "qa-credit-request-0001"
+        },
+        "status": 409,
+        "body": "{\"errorCode\":\"topups_disabled\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "topups_disabled"
+      },
+      {
+        "name": "creditReverse_replay",
+        "operation": "creditReverse",
+        "path": "/api/v1/credits/grant/reverse",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "idempotencyKey": "qa-credit-request-0001"
+        },
+        "status": 200,
+        "body": "{\"allowed\":true,\"remaining\":15,\"allowanceRemaining\":10,\"topUpRemaining\":5,\"replayed\":true,\"periodEndsAt\":null,\"errorCode\":null}",
+        "expectedAllowed": true,
+        "expectedErrorCode": null,
+        "expected": {
+          "allowed": true,
+          "remaining": 15,
+          "allowanceRemaining": 10,
+          "topUpRemaining": 5,
+          "replayed": true,
+          "periodEndsAt": null,
+          "errorCode": null
+        },
+        "expectedAmounts": {
+          "remaining": "15",
+          "allowanceRemaining": "10",
+          "topUpRemaining": "5"
+        }
+      },
+      {
+        "name": "creditReference_success",
+        "operation": "creditReference",
+        "path": "/api/v1/credits/topup-reference",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY"
+        },
+        "status": 200,
+        "body": "{\"reference\":\"pctu_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"expiresAt\":\"2026-12-21T00:00:00Z\"}",
+        "expectedAllowed": true,
+        "expectedErrorCode": null,
+        "expectedReference": "pctu_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "expectedExpiresAt": "2026-12-21T00:00:00Z"
+      },
+      {
+        "name": "creditReference_conflict",
+        "operation": "creditReference",
+        "path": "/api/v1/credits/topup-reference",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY"
+        },
+        "status": 409,
+        "body": "{\"errorCode\":\"idempotency_conflict\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "idempotency_conflict"
+      },
+      {
+        "name": "creditReference_not_found",
+        "operation": "creditReference",
+        "path": "/api/v1/credits/topup-reference",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY"
+        },
+        "status": 404,
+        "body": "{\"errorCode\":\"invalid_license\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "invalid_license"
+      },
+      {
+        "name": "creditReference_disabled",
+        "operation": "creditReference",
+        "path": "/api/v1/credits/topup-reference",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY"
+        },
+        "status": 409,
+        "body": "{\"errorCode\":\"topups_disabled\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "topups_disabled"
+      },
+      {
+        "name": "creditGrant_server_failure",
+        "operation": "creditGrant",
+        "path": "/api/v1/credits/grant",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "amount": 5,
+          "idempotencyKey": "qa-credit-request-0001",
+          "reason": "qa_render"
+        },
+        "status": 500,
+        "body": "{}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "request_failed"
+      },
+      {
+        "name": "creditGrant_invalid_schema",
+        "operation": "creditGrant",
+        "path": "/api/v1/credits/grant",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "amount": 5,
+          "idempotencyKey": "qa-credit-request-0001",
+          "reason": "qa_render"
+        },
+        "status": 200,
+        "body": "{}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "invalid_response"
+      },
+      {
+        "name": "creditReverse_server_failure",
+        "operation": "creditReverse",
+        "path": "/api/v1/credits/grant/reverse",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "idempotencyKey": "qa-credit-request-0001"
+        },
+        "status": 500,
+        "body": "{}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "request_failed"
+      },
+      {
+        "name": "creditReverse_invalid_schema",
+        "operation": "creditReverse",
+        "path": "/api/v1/credits/grant/reverse",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY",
+          "idempotencyKey": "qa-credit-request-0001"
+        },
+        "status": 200,
+        "body": "{}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "invalid_response"
+      },
+      {
+        "name": "creditReference_server_failure",
+        "operation": "creditReference",
+        "path": "/api/v1/credits/topup-reference",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY"
+        },
+        "status": 500,
+        "body": "{}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "request_failed"
+      },
+      {
+        "name": "creditReference_invalid_schema",
+        "operation": "creditReference",
+        "path": "/api/v1/credits/topup-reference",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY"
+        },
+        "status": 200,
+        "body": "{}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "invalid_response"
+      },
+      {
+        "name": "creditReference_invalid_token",
+        "operation": "creditReference",
+        "path": "/api/v1/credits/topup-reference",
+        "request": {
+          "licenseKey": "QA-CREDIT-KEY"
+        },
+        "status": 200,
+        "body": "{\"reference\": \"pctu_gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\", \"expiresAt\": \"2026-12-21T00:00:00Z\"}",
+        "expectedAllowed": false,
+        "expectedErrorCode": "invalid_response"
+      }
+    ]
+  }
 }

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(permitcore-sdk VERSION 2.1.1 LANGUAGES CXX)
+project(permitcore-sdk VERSION 2.2.0 HOMEPAGE_URL "https://permitcore.dev/docs/getting-started" LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

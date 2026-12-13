@@ -9,6 +9,7 @@
 #include <openssl/x509.h>
 #include <openssl/sha.h>
 #include <sstream>
+#include <limits>
 #include <fstream>
 #include <stdexcept>
 #include <algorithm>
@@ -52,6 +53,7 @@ static std::string get_temp_dir();
 
 namespace {
 class InvalidResponse : public PermitException { public: InvalidResponse() : PermitException("Invalid server response.") {} };
+class CreditSchemaInvalid : public PermitException { public: CreditSchemaInvalid() : PermitException("Invalid credit response.") {} };
 class HttpRejection : public PermitException {
 public:
     long status;
@@ -364,6 +366,61 @@ MeterResult PermitClient::meter(const std::string& license_key,
 
 // ── HTTP helpers ──────────────────────────────────────────────────────────────
 
+CreditResult PermitClient::get_credit_balance(const std::string& license_key) {
+    return credit_request("api/v1/credits/balance?licenseKey=" + url_encode(license_key), nullptr);
+}
+CreditResult PermitClient::consume_credits(const std::string& license_key, std::int64_t amount,
+    const std::string& idempotency_key, const std::string& api_key, const std::string& reason) {
+    if (api_key.empty() || api_key.find_first_of("\r\n") != std::string::npos) {
+        CreditResult result; result.error_code="invalid_request"; return result;
+    }
+    auto payload=nlohmann::json{{"licenseKey",license_key},{"amount",amount},{"idempotencyKey",idempotency_key}};
+    if (!reason.empty()) payload["reason"]=reason;
+    auto body=payload.dump();return credit_request("api/v1/credits/consume", &body, api_key);
+}
+CreditResult PermitClient::grant_credits(const std::string& license_key, std::int64_t amount, const std::string& idempotency_key, const std::string& api_key, const std::string& reason) {
+    if(api_key.empty()||api_key.find_first_of("\r\n")!=std::string::npos){CreditResult r;r.error_code="invalid_request";return r;}
+    auto data=nlohmann::json{{"licenseKey",license_key},{"amount",amount},{"idempotencyKey",idempotency_key}};if(!reason.empty())data["reason"]=reason;
+    auto body=data.dump();return credit_request("api/v1/credits/grant",&body,api_key);
+}
+CreditResult PermitClient::reverse_credit_grant(const std::string& license_key, const std::string& idempotency_key, const std::string& api_key) {
+    if(api_key.empty()||api_key.find_first_of("\r\n")!=std::string::npos){CreditResult r;r.error_code="invalid_request";return r;}
+    auto body=nlohmann::json{{"licenseKey",license_key},{"idempotencyKey",idempotency_key}}.dump();return credit_request("api/v1/credits/grant/reverse",&body,api_key);
+}
+TopUpReferenceResult PermitClient::create_top_up_reference(const std::string& license_key, const std::string& api_key) {
+    TopUpReferenceResult result;
+    if(api_key.empty()||api_key.find_first_of("\r\n")!=std::string::npos){result.error_code="invalid_request";return result;}
+    try{
+        auto body=nlohmann::json{{"licenseKey",license_key}}.dump();auto data=nlohmann::json::parse(http_request(base_url_+"/api/v1/credits/topup-reference",&body,nullptr,api_key));
+        if(!data.is_object()||!data.contains("reference")||!data["reference"].is_string()||!data.contains("expiresAt")||!data["expiresAt"].is_string())throw CreditSchemaInvalid();
+        result.reference=data["reference"].get<std::string>();result.expires_at=data["expiresAt"].get<std::string>();
+        if(!std::regex_match(result.reference,std::regex("pctu_[a-f0-9]{64}"))||result.expires_at.empty())throw CreditSchemaInvalid();return result;
+    }catch(const HttpRejection& e){try{result.error_code=nlohmann::json::parse(e.body).value("errorCode",std::string("http_error"));}catch(...){result.error_code="http_error";}}
+    catch(const CreditSchemaInvalid&){result.error_code="invalid_response";}catch(...){result.error_code="request_failed";}
+    result.reference.clear();result.expires_at.clear();return result;
+}
+CreditResult PermitClient::credit_request(const std::string& path, const std::string* body, const std::string& api_key) {
+    CreditResult result;
+    try {
+        const auto data=nlohmann::json::parse(http_request(base_url_+"/"+path,body,nullptr,api_key));
+        if (!data.is_object() || !data.contains("allowed") || !data["allowed"].is_boolean()) throw CreditSchemaInvalid();
+        for (const auto* field : {"remaining","allowanceRemaining","topUpRemaining"})
+            if (!data.contains(field) || !data[field].is_number_integer() ||
+                (data[field].is_number_unsigned() && data[field].get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))) throw CreditSchemaInvalid();
+        result.allowed=data["allowed"].get<bool>();result.remaining=data["remaining"].get<std::int64_t>();
+        result.allowance_remaining=data["allowanceRemaining"].get<std::int64_t>();result.top_up_remaining=data["topUpRemaining"].get<std::int64_t>();
+        if(data.contains("periodEndsAt") && !data["periodEndsAt"].is_null()) result.period_ends_at=data["periodEndsAt"].get<std::string>();
+        result.replayed=data.value("replayed",false);
+        if(data.contains("errorCode") && !data["errorCode"].is_null()) result.error_code=data["errorCode"].get<std::string>();
+        return result;
+    } catch (const HttpRejection& error) {
+        try { auto data=nlohmann::json::parse(error.body); result.error_code=data.value("errorCode",std::string("http_error")); }
+        catch (...) {result.error_code="http_error";}
+    } catch (const CreditSchemaInvalid&) { result=CreditResult{};result.error_code="invalid_response"; }
+    catch (...) { result=CreditResult{};result.error_code="request_failed"; }
+    result.allowed=false;return result;
+}
+
 std::string PermitClient::http_get(const std::string& url) {
     return http_request(url, nullptr, nullptr);
 }
@@ -372,7 +429,7 @@ std::string PermitClient::http_post(const std::string& url, const std::string& b
     return http_request(url, &body, status_code);
 }
 
-std::string PermitClient::http_request(const std::string& url, const std::string* body, long* status_code) {
+std::string PermitClient::http_request(const std::string& url, const std::string* body, long* status_code, const std::string& api_key) {
     const auto path = url.substr(base_url_.size());
     const bool safe = body ? (path == "/api/v1/validate" || path == "/api/v1/float/heartbeat") :
         (path == "/api/v1/nonce" || std::regex_match(path, std::regex("/api/v1/[^/]+/public-key")));
@@ -382,6 +439,7 @@ std::string PermitClient::http_request(const std::string& url, const std::string
         std::string response;
         std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
             curl_slist_append(nullptr, "Content-Type: application/json"), curl_slist_free_all);
+        if (!api_key.empty()) headers.reset(curl_slist_append(headers.release(), ("X-Api-Key: " + api_key).c_str()));
         curl_easy_setopt(curl.get(), CURLOPT_URL, url.c_str());
         curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_callback);
         curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);

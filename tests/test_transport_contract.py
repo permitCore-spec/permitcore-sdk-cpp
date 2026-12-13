@@ -51,6 +51,40 @@ for v in contract['transportCases'] + [timeout_case]:
         failures.append({'case':v['name'], 'reason':str(error)})
     finally:
         server.shutdown(); server.server_close(); thread.join()
+for v in contract['credits']['cases']:
+    requests=[]
+    class CreditHandler(BaseHTTPRequestHandler):
+        def do_GET(self):self.respond()
+        def do_POST(self):self.respond()
+        def log_message(self,*args):pass
+        def respond(self):
+            body=self.rfile.read(int(self.headers.get('Content-Length',0)))
+            requests.append((self.command,self.path,self.headers.get('X-Api-Key'),body))
+            self.send_response(v['status']);self.send_header('Content-Type','application/json')
+            if v.get('truncatedBody'):self.send_header('Content-Length',str(len(v['body'].encode())+20))
+            self.end_headers();self.wfile.write(v['body'].encode())
+    server=ThreadingHTTPServer(('127.0.0.1',0),CreditHandler)
+    thread=threading.Thread(target=lambda:server.serve_forever(poll_interval=0.01),daemon=True);thread.start()
+    try:
+        process=subprocess.run([args.probe,'http://127.0.0.1:'+str(server.server_port),v['operation'],'2','2'],capture_output=True,text=True,timeout=10)
+        assert process.returncode==0,process.stderr
+        actual=json.loads(process.stdout);assert actual['allowed'] is v['expectedAllowed'],actual
+        assert actual['errorCode']==(v['expectedErrorCode'] or ''),actual
+        assert len(requests)==1,requests
+        method,path,key,body=requests[0];consume=v['operation']=='creditConsume';post=v['operation']!='creditBalance'
+        assert method==('POST' if post else 'GET')
+        assert path==v.get('path','/api/v1/credits/consume' if consume else '/api/v1/credits/balance?licenseKey=QA-CREDIT-KEY'),path
+        assert key==('permit_credits_test_QA_SERVER_ONLY' if post else None),key
+        if post:assert json.loads(body)==v.get('request',contract['credits']['consume']['request']),body
+        else:assert body==b''
+        if v.get('expectedReference'):assert actual['reference']==v['expectedReference'] and actual['expiresAt']==v['expectedExpiresAt']
+        if v.get('expectedAmounts'):
+            for field in ['remaining','allowanceRemaining','topUpRemaining']:assert actual[field]==int(v['expectedAmounts'][field]),actual
+            assert actual['replayed'] is v['expected']['replayed']
+            assert actual['periodEndsAt']==v['expected']['periodEndsAt']
+        passed+=1
+    except (AssertionError,ValueError,subprocess.SubprocessError) as error:failures.append({'case':'credit:'+v['name'],'reason':str(error)})
+    finally:server.shutdown();server.server_close();thread.join()
 try:
     subprocess.run([args.probe,'configuration'],check=True,timeout=5); passed += 1
 except subprocess.SubprocessError as error: failures.append({'case':'configuration','reason':str(error)})

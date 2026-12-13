@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <cstdint>
 #include <map>
 #include <vector>
 #include <optional>
@@ -63,6 +64,16 @@ struct FloatingSession {
     std::string message;
     std::string error_code;
 };
+
+struct CreditResult {
+    bool allowed = false;
+    std::int64_t remaining = 0, allowance_remaining = 0, top_up_remaining = 0;
+    std::optional<std::string> period_ends_at;
+    bool replayed = false;
+    std::string error_code;
+};
+
+struct TopUpReferenceResult { std::string reference, expires_at, error_code; };
 
 struct MeterResult {
     bool        recorded = false;
@@ -245,6 +256,15 @@ public:
                       const std::string& event_name,
                       int quantity = 1);
 
+    // Online only. Consume belongs on a backend/dedicated server; never ship the API key.
+    // Backend/dedicated server only. Never distribute a grant key with an application.
+    CreditResult grant_credits(const std::string& license_key, std::int64_t amount, const std::string& idempotency_key, const std::string& api_key, const std::string& reason = "");
+    CreditResult reverse_credit_grant(const std::string& license_key, const std::string& idempotency_key, const std::string& api_key);
+    TopUpReferenceResult create_top_up_reference(const std::string& license_key, const std::string& api_key);
+    CreditResult get_credit_balance(const std::string& license_key);
+    CreditResult consume_credits(const std::string& license_key, std::int64_t amount,
+        const std::string& idempotency_key, const std::string& api_key, const std::string& reason = "");
+
     // Floating credentials always travel in POST bodies, never URL paths or queries.
     // Key-only portal removal; OTP/account requirements are never bypassed.
     bool deactivate(const std::string& tenant_slug, const std::string& license_key,
@@ -334,7 +354,8 @@ private:
     std::optional<GraceCachePayload> trusted_grace_token(const std::string& token, const std::string& key, const std::string& device_id, const std::string& product_id, bool activation);
     OfflineTokenResult trusted_offline_token(const std::string& token, const std::string& device_id, const std::string& product_id);
 
-    std::string http_request(const std::string& url, const std::string* body, long* status_code);
+    std::string http_request(const std::string& url, const std::string* body, long* status_code, const std::string& api_key = "");
+    CreditResult credit_request(const std::string& path, const std::string* body, const std::string& api_key = "");
     std::string http_get(const std::string& url);
     std::string http_post(const std::string& url, const std::string& body, long* status_code = nullptr);
 
